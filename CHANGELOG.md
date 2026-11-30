@@ -18,6 +18,21 @@ format (v2 → v3 → v4 → v5), jamais silencieuse.
 
 ## [Unreleased]
 
+### Ajouté — phase 1.4 (feuille de route Vsora) : `.llm` v3 scellé et transactionnel
+
+- **SHA-256 interne** (`src/sha256.c`, FIPS 180-4, testé sur le vecteur « abc »)
+- **`.llm` v3** : header + payload (params + table BPE) + trailer
+  `traininfo` (lr, epochs, loss, timestamp) + digest SHA-256 du tout ;
+  `llm_save` écrit v3, `llm_load` accepte v1/v2/v3
+- **Chargement transactionnel** : le fichier est lu et vérifié en entier
+  AVANT de toucher au modèle — en cas d'erreur (checksum EINVAL,
+  troncature EIO, > 64 Mio EFBIG) le modèle est inchangé
+- `llm_train` enregistre le traininfo ; test_llm.c : +9 tests
+  (vecteur SHA, round-trip v3, corruption, troncature, v1/v2 legacy)
+- **fuzz `.llm`** : `tests/fuzz_llm.c` + seeds v1/v2/v3 dans `fuzz.sh`
+  (mutations ×300/driver) — 0 crash, rejets propres, contrat
+  transactionnel vérifié par le driver
+
 ### Ajouté — phase 1.1 (feuille de route Vsora) : cœur LLM moderne
 
 - **BPE** : `llm_bpe_train` (merges gloutons déterministes), `llm_bpe_install`,

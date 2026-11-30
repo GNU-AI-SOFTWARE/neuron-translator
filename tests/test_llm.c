@@ -19,13 +19,16 @@
  * Pure C23/POSIX + libm: no Hurd, no trivfs — runs on any system.
  */
 
+#define _POSIX_C_SOURCE 200809L
 #include <errno.h>
+#include <unistd.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "llm.h"
+#include "sha256.h"
 
 static int failures = 0;
 
@@ -287,6 +290,132 @@ int main (void)
         size_t n2 = llm_encode (&w, "abcd", e2, 64);
         check ("v2 encode identical after load",
                n1 == n2 && memcmp (e1, e2, n1 * sizeof (uint16_t)) == 0);
+        llm_free (&v);
+        llm_free (&w);
+        remove (path);
+    }
+
+
+    /* --- Phase 1.4: SHA-256 known vector ------------------------ */
+    {
+        uint8_t d[SHA256_DIGEST_SIZE];
+        sha256("abc", 3, d);
+        static const uint8_t want[SHA256_DIGEST_SIZE] = {
+            0xba,0x78,0x16,0xbf,0x8f,0x01,0xcf,0xea,0x41,0x41,0x40,0xde,
+            0x5d,0xae,0x22,0x23,0xb0,0x03,0x61,0xa3,0x96,0x17,0x7a,0x9c,
+            0xb4,0x10,0xff,0x61,0xf2,0x00,0x15,0xad };
+        check ("sha256(abc) FIPS vector", memcmp(d, want, 32) == 0);
+    }
+
+    /* --- Phase 1.4: .llm v3 sealed + transactional -------------- */
+    {
+        const char *path = "test-llm-v3.llm";
+        LlmModel v = {0};
+        if (llm_init (&v) != 0)
+            return 2;
+        const char *corpus = "abababab cdcdcdcd abab cdcd abab";
+        uint16_t ids[128];
+        size_t n = llm_tokenize (corpus, ids, 128);
+        llm_train (&v, ids, n, 3, 0.05);      /* sets traininfo */
+        check ("traininfo recorded", v.has_train_info
+               && v.train_epochs == 3 && v.train_lr == 0.05);
+        check ("v3 save", llm_save (&v, path) == 0);
+        LlmModel w = {0};
+        check ("v3 load", llm_load (&w, path) == 0);
+        check ("v3 traininfo round-trip", w.has_train_info
+               && w.train_epochs == 3 && w.train_lr == 0.05
+               && w.train_loss == v.train_loss);
+        check ("v3 params round-trip",
+               memcmp (v.params, w.params,
+                       LLM_PARAM_FLOATS * sizeof (float)) == 0);
+
+        /* corrupted payload byte -> EINVAL, model untouched */
+        {
+            long sz;
+            FILE *fp = fopen (path, "r+b");
+            fseek (fp, 0, SEEK_END); sz = ftell (fp);
+            fseek (fp, 100, SEEK_SET);        /* inside params */
+            int c = fgetc (fp);
+            fseek (fp, 100, SEEK_SET);
+            fputc (c ^ 0xFF, fp);
+            fclose (fp);
+            LlmModel before = {0};
+            llm_init (&before);
+            memcpy (before.params, w.params,
+                    LLM_PARAM_FLOATS * sizeof (float));
+            LlmModel t = {0};
+            llm_init (&t);
+            memcpy (t.params, w.params, LLM_PARAM_FLOATS * sizeof (float));
+            errno = 0;
+            int rc = llm_load (&t, path);
+            check ("v3 corrupted checksum rejected EINVAL",
+                   rc != 0 && errno == EINVAL);
+            check ("v3 transactional: model untouched on error",
+                   memcmp (t.params, before.params,
+                           LLM_PARAM_FLOATS * sizeof (float)) == 0);
+            llm_free (&before);
+            llm_free (&t);
+            /* restore the good file */
+            remove (path);
+            llm_save (&v, path);
+            (void) sz;
+        }
+
+        /* truncated file -> EIO, model untouched */
+        {
+            FILE *fp = fopen (path, "r+b");
+            ftruncate (fileno (fp), 1000);
+            fclose (fp);
+            LlmModel t = {0};
+            llm_init (&t);
+            memcpy (t.params, w.params, LLM_PARAM_FLOATS * sizeof (float));
+            errno = 0;
+            int rc = llm_load (&t, path);
+            check ("v3 truncated rejected", rc != 0
+                   && (errno == EIO || errno == EINVAL));
+            check ("v3 truncated: model untouched",
+                   memcmp (t.params, w.params,
+                           LLM_PARAM_FLOATS * sizeof (float)) == 0);
+            llm_free (&t);
+        }
+
+        /* legacy v1 (bytes only, 3-word header) still loads */
+        {
+            const char *p1 = "test-llm-v1.llm";
+            FILE *fp = fopen (p1, "wb");
+            uint32_t h[3] = { LLM_FILE_MAGIC, 1u, LLM_PARAM_FLOATS };
+            fwrite (h, sizeof h, 1, fp);
+            fwrite (v.params, sizeof (float), LLM_PARAM_FLOATS, fp);
+            fclose (fp);
+            LlmModel l1 = {0};
+            check ("v1 legacy load", llm_load (&l1, p1) == 0
+                   && l1.n_merges == 0
+                   && memcmp (l1.params, v.params,
+                              LLM_PARAM_FLOATS * sizeof (float)) == 0);
+            llm_free (&l1);
+            remove (p1);
+        }
+
+        /* legacy v2 (4-word header + merges, no checksum) loads */
+        {
+            const char *p2 = "test-llm-v2legacy.llm";
+            uint16_t ma[4] = { 'a', 'b', 'c', 'd' };
+            uint16_t mb[4] = { 'b', 'c', 'd', 'e' };
+            llm_bpe_install (&v, ma, mb, 4);
+            FILE *fp = fopen (p2, "wb");
+            uint32_t h[4] = { LLM_FILE_MAGIC, 2u, LLM_PARAM_FLOATS, 4u };
+            fwrite (h, sizeof h, 1, fp);
+            fwrite (v.params, sizeof (float), LLM_PARAM_FLOATS, fp);
+            fwrite (ma, sizeof (uint16_t), 4, fp);
+            fwrite (mb, sizeof (uint16_t), 4, fp);
+            fclose (fp);
+            LlmModel l2 = {0};
+            check ("v2 legacy load", llm_load (&l2, p2) == 0
+                   && l2.n_merges == 4);
+            llm_free (&l2);
+            remove (p2);
+        }
+
         llm_free (&v);
         llm_free (&w);
         remove (path);

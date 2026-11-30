@@ -9,7 +9,8 @@ cd "$(dirname "$0")/.."
 
 NN=tests/fuzz_nn
 CMD=tests/fuzz_cmd
-[ -x "$NN" ] && [ -x "$CMD" ] || { echo "fuzz: SKIP: drivers not built"; exit 77; }
+LLM=tests/fuzz_llm
+[ -x "$NN" ] && [ -x "$CMD" ] && [ -x "$LLM" ] || { echo "fuzz: SKIP: drivers not built"; exit 77; }
 command -v python3 >/dev/null 2>&1 || { echo "fuzz: SKIP: no python3"; exit 77; }
 
 ITERS=${ITERS:-300}
@@ -58,6 +59,22 @@ open(os.path.join(d, 'seed5.nn'), 'wb').write(
     struct.pack('<IH', 0x4E455552, 5) + _v4[6:]
     + struct.pack('<IHH', 0x35524E54, 1, 0)
     + struct.pack('<dQdqII', 0.05, 200, 0.001234, 1767225600, 0, 0))
+# .llm seeds: valid v1 (bytes), v2 (merges, no checksum), v3 (sealed).
+import hashlib
+# LLM_PARAM_FLOATS = 8192*32 + 4096*32 + 2*8352 + 32 + 8192*32 + 8192
+NPAR = 8192*32 + 4096*32 + 2*8352 + 32 + 8192*32 + 8192
+params = struct.pack('<%df' % NPAR, *([0.01] * NPAR))
+merges = struct.pack('<8H', 97, 98, 98, 99, 99, 100, 100, 101)
+ti = struct.pack('<dQdq', 0.05, 10, 0.5, 1767225600)
+open(os.path.join(d, 'seed-v1.llm'), 'wb').write(
+    struct.pack('<III', 0x4C4C4D31, 1, NPAR) + params)
+open(os.path.join(d, 'seed-v2.llm'), 'wb').write(
+    struct.pack('<IIII', 0x4C4C4D31, 2, NPAR, 4) + params + merges)
+hdr3 = struct.pack('<IIII', 0x4C4C4D31, 3, NPAR, 4)
+digest = hashlib.sha256(hdr3 + params + merges + ti).digest()
+open(os.path.join(d, 'seed.llm'), 'wb').write(
+    hdr3 + params + merges + ti + digest)
+
 # command seeds
 open(os.path.join(d, 'seed.cmd'), 'w').write(
     "topology 4,6,5,3\ninput 0.1,0.2,0.3,0.4\nslice 1:2\nslice full\n"
@@ -117,6 +134,9 @@ run_driver "$NN" "$TMPD/seed4.nn" nn4
 run_driver "$NN" "$TMPD/seed3.nn" nn3
 run_driver "$NN" "$TMPD/seed5.nn" nn5
 run_driver "$CMD" "$TMPD/seed.cmd" cmd
+run_driver "$LLM" "$TMPD/seed.llm" llm3
+run_driver "$LLM" "$TMPD/seed-v1.llm" llm1
+run_driver "$LLM" "$TMPD/seed-v2.llm" llm2
 
 if [ "$FAIL" = 0 ]; then
     echo "fuzz: OK ($ITERS mutations x 5 drivers, 0 crash)"

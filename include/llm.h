@@ -57,7 +57,12 @@
 
 /* --- Model file format -------------------------------------------- */
 #define LLM_FILE_MAGIC    0x4C4C4D31u   /* 'L' 'L' 'M' '1' */
-#define LLM_FILE_VERSION  2u   /* v2 adds the BPE merge table; v1 = bytes only */
+#define LLM_FILE_VERSION  3u   /* v3: checksum (SHA-256) + traininfo trailer;
+                                  v2: BPE merges, no checksum; v1: bytes only */
+/* v3 trailer after the payload: traininfo then the 32-byte digest.
+ * traininfo = { double lr; uint64_t epochs; double loss; int64_t at } */
+#define LLM_TRAININFO_BYTES 32u
+#define LLM_FILE_MAX_BYTES (64u * 1024u * 1024u)  /* hard load bound */
 
 /** Per-block parameter count, in floats: ln1 gamma, Wq, Wk, Wv, Wo,
  *  ln2 gamma, W1, b1, W2, b2. */
@@ -92,6 +97,12 @@ typedef struct LlmModel {
     uint16_t *bpe_b;      /**< merge right ids */
     size_t   n_merges;    /**< active merges (vocab = 259 + n_merges) */
     size_t   kv_len;      /**< cached positions (decode state) */
+    /* traininfo, persisted in .llm v3 (roadmap phase 1.4) */
+    double   train_lr;    /**< lr of the last training run */
+    uint64_t train_epochs;/**< steps of the last training run */
+    double   train_loss;  /**< final loss of the last training run */
+    int64_t  train_at;    /**< unix time of the last training run */
+    bool     has_train_info;
     void  *mem;           /**< the single allocated block */
     size_t mem_size;
     bool   initialized;
@@ -277,15 +288,20 @@ double llm_train(LlmModel *m, const uint16_t *ids, size_t n,
                  size_t steps, double lr);
 
 /**
- * @brief Save model parameters + BPE table to a file (.llm v2)
+ * @brief Save model parameters + BPE table + traininfo to a .llm v3
+ *        file, sealed with a SHA-256 trailer (phase 1.4: immutable,
+ *        checksummed artifact)
  * @return 0 on success, -1 on error (errno set)
  */
 int llm_save(const LlmModel *m, const char *path);
 
 /**
- * @brief Load a .llm file; v1 (byte-level, no merges) and v2 are
- *        accepted; unknown magic/version is rejected with errno EINVAL
- *        and the model is left untouched
+ * @brief Load a .llm file TRANSACTIONALLY (phase 1.4): v1 (bytes only),
+ *        v2 (BPE merges, no checksum) and v3 (checksum + traininfo) are
+ *        accepted.  The whole file is read and verified BEFORE the
+ *        model is touched: on any error the model is left exactly as it
+ *        was, errno is set (EINVAL on bad magic/version/checksum,
+ *        EIO on truncated payload, EFBIG beyond LLM_FILE_MAX_BYTES).
  * @return 0 on success, -1 on error (errno set)
  */
 int llm_load(LlmModel *m, const char *path);

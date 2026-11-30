@@ -28,12 +28,14 @@
  */
 
 #include "llm.h"
+#include "sha256.h"
 
 #include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 /*****************************************************************************
  *                                                                           *
@@ -293,64 +295,155 @@ void llm_free(LlmModel *m)
     m->initialized = false;
 }
 
+/* --- .llm v3: header {magic, version, params, merges}, payload
+ * (params + merges), trailer (traininfo 28 bytes + SHA-256 of
+ * header+payload).  v1/v2 remain readable (no trailer). -------------- */
+
 int llm_save(const LlmModel *m, const char *path)
 {
     if (!m || !m->initialized || !path) { errno = EINVAL; return -1; }
     FILE *f = fopen(path, "wb");
     if (!f) return -1;
-    /* v2 header: magic, version, param count, merge count. */
     uint32_t header[4] = { LLM_FILE_MAGIC, LLM_FILE_VERSION,
                            LLM_PARAM_FLOATS, (uint32_t)m->n_merges };
+    /* traininfo trailer (32 bytes): lr, epochs, loss, at (all 8 bytes) */
+    double lr = m->train_lr;
+    uint64_t ep = m->train_epochs;
+    double loss = m->train_loss;
+    int64_t at = m->train_at;
+
+    /* digest covers header + payload + traininfo */
+    Sha256 c;
+    sha256_init(&c);
+    sha256_update(&c, header, sizeof header);
+    sha256_update(&c, m->params, LLM_PARAM_FLOATS * sizeof(float));
+    sha256_update(&c, m->bpe_a, m->n_merges * sizeof(uint16_t));
+    sha256_update(&c, m->bpe_b, m->n_merges * sizeof(uint16_t));
+    /* traininfo: 8+8+8+8 = 32 bytes on disk (at as int64) */
+    uint8_t ti32[32];
+    memcpy(ti32 + 0, &lr, 8);
+    memcpy(ti32 + 8, &ep, 8);
+    memcpy(ti32 + 16, &loss, 8);
+    memcpy(ti32 + 24, &at, 8);
+    sha256_update(&c, ti32, sizeof ti32);
+    uint8_t digest[SHA256_DIGEST_SIZE];
+    sha256_final(&c, digest);
+
     int ok = fwrite(header, sizeof header, 1, f) == 1
           && fwrite(m->params, sizeof(float), LLM_PARAM_FLOATS, f)
              == LLM_PARAM_FLOATS
           && fwrite(m->bpe_a, sizeof(uint16_t), m->n_merges, f)
              == m->n_merges
           && fwrite(m->bpe_b, sizeof(uint16_t), m->n_merges, f)
-             == m->n_merges;
+             == m->n_merges
+          && fwrite(ti32, 1, sizeof ti32, f) == sizeof ti32
+          && fwrite(digest, 1, sizeof digest, f) == sizeof digest;
     if (fclose(f) != 0)
         ok = 0;
     return ok ? 0 : -1;
 }
 
+/* Read and fully verify a .llm file into a FRESH model; only on total
+ * success is the caller's model swapped.  Returns 0/-1 with errno. */
+static int
+llm_load_verified(const char *path, LlmModel *out)
+{
+    if (llm_init(out) != 0)
+        return -1;
+    FILE *f = fopen(path, "rb");
+    if (!f)
+        goto fail;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); goto fail; }
+    long sz = ftell(f);
+    if (sz < 0 || (uint64_t)sz > LLM_FILE_MAX_BYTES) {
+        fclose(f);
+        errno = EFBIG;
+        goto fail;
+    }
+    rewind(f);
+    size_t fsz = (size_t)sz;
+    uint8_t *buf = malloc(fsz ? fsz : 1);
+    if (!buf) { fclose(f); errno = ENOMEM; goto fail; }
+    if (fread(buf, 1, fsz, f) != fsz) {
+        free(buf); fclose(f); errno = EIO; goto fail;
+    }
+    fclose(f);
+
+    if (fsz < 12) { free(buf); errno = EINVAL; goto fail; }
+    uint32_t magic, version, pcount;
+    memcpy(&magic, buf, 4);
+    memcpy(&version, buf + 4, 4);
+    memcpy(&pcount, buf + 8, 4);
+    if (magic != LLM_FILE_MAGIC || pcount != LLM_PARAM_FLOATS
+        || (version != 1u && version != 2u && version != 3u)) {
+        free(buf); errno = EINVAL; goto fail;
+    }
+
+    size_t off = 12;
+    uint32_t n_merges = 0;
+    if (version >= 2u) {
+        if (fsz < 16) { free(buf); errno = EINVAL; goto fail; }
+        memcpy(&n_merges, buf + 12, 4);
+        off = 16;
+        if (n_merges > LLM_BPE_MAX_MERGES) {
+            free(buf); errno = EINVAL; goto fail;
+        }
+    }
+    size_t payload = LLM_PARAM_FLOATS * sizeof(float)
+                   + 2u * n_merges * sizeof(uint16_t);
+    size_t trailer = version >= 3u
+        ? 32u + SHA256_DIGEST_SIZE : 0u;
+    if (fsz != off + payload + trailer) {
+        free(buf);
+        errno = (fsz < off + payload) ? EIO : EINVAL;
+        goto fail;
+    }
+    if (version >= 3u) {
+        /* verify the SHA-256 seal over header + payload + traininfo */
+        uint8_t digest[SHA256_DIGEST_SIZE];
+        sha256(buf, off + payload + 32u, digest);
+        if (memcmp(digest, buf + off + payload + 32u, SHA256_DIGEST_SIZE)
+            != 0) {
+            free(buf); errno = EINVAL; goto fail;   /* checksum mismatch */
+        }
+        double lr; uint64_t ep; double loss; int64_t at;
+        memcpy(&lr, buf + off + payload, 8);
+        memcpy(&ep, buf + off + payload + 8, 8);
+        memcpy(&loss, buf + off + payload + 16, 8);
+        memcpy(&at, buf + off + payload + 24, 8);
+        out->train_lr = lr;
+        out->train_epochs = ep;
+        out->train_loss = loss;
+        out->train_at = at;
+        out->has_train_info = true;
+    }
+    memcpy(out->params, buf + off, LLM_PARAM_FLOATS * sizeof(float));
+    if (n_merges) {
+        memcpy(out->bpe_a, buf + off + LLM_PARAM_FLOATS * sizeof(float),
+               n_merges * sizeof(uint16_t));
+        memcpy(out->bpe_b,
+               buf + off + LLM_PARAM_FLOATS * sizeof(float)
+                   + n_merges * sizeof(uint16_t),
+               n_merges * sizeof(uint16_t));
+    }
+    out->n_merges = n_merges;
+    out->kv_len = 0;
+    free(buf);
+    return 0;
+
+fail:
+    llm_free(out);
+    return -1;
+}
+
 int llm_load(LlmModel *m, const char *path)
 {
     if (!m || !path) { errno = EINVAL; return -1; }
-    FILE *f = fopen(path, "rb");
-    if (!f) return -1;
-    uint32_t header[3];
-    uint32_t n_merges = 0;
-    if (fread(header, sizeof header, 1, f) != 1
-        || header[0] != LLM_FILE_MAGIC
-        || (header[1] != 1u && header[1] != LLM_FILE_VERSION)
-        || header[2] != LLM_PARAM_FLOATS) {
-        fclose(f);
-        errno = EINVAL;
-        return -1;
-    }
-    if (header[1] >= 2u
-        && (fread(&n_merges, sizeof n_merges, 1, f) != 1
-            || n_merges > LLM_BPE_MAX_MERGES)) {
-        fclose(f);
-        errno = EINVAL;
-        return -1;
-    }
-    if (!m->initialized && llm_init(m) != 0) {
-        fclose(f);
-        return -1;
-    }
-    int ok = fread(m->params, sizeof(float), LLM_PARAM_FLOATS, f)
-             == LLM_PARAM_FLOATS;
-    m->n_merges = 0;
-    if (ok && header[1] >= 2u) {
-        ok = fread(m->bpe_a, sizeof(uint16_t), n_merges, f) == n_merges
-          && fread(m->bpe_b, sizeof(uint16_t), n_merges, f) == n_merges;
-        if (ok)
-            m->n_merges = n_merges;
-    }
-    m->kv_len = 0;
-    fclose(f);
-    if (!ok) { errno = EIO; return -1; }
+    LlmModel fresh = {0};
+    if (llm_load_verified(path, &fresh) != 0)
+        return -1;              /* m is untouched: transactional */
+    llm_free(m);
+    *m = fresh;
     return 0;
 }
 
@@ -902,6 +995,12 @@ double llm_train(LlmModel *m, const uint16_t *ids, size_t n,
         for (size_t i = 0; i < LLM_PARAM_FLOATS; i++)
             m->params[i] -= (float)lr * m->grads[i];
     }
+    /* phase 1.4: persist training metadata with the model (.llm v3) */
+    m->train_lr = lr;
+    m->train_epochs = steps;
+    m->train_loss = last;
+    m->train_at = (int64_t)time(NULL);
+    m->has_train_info = true;
     return last;
 }
 

@@ -18,6 +18,7 @@ CORE_SOURCES = \
     neuron.c \
     llm.c \
     llm-cmd.c \
+    sha256.c \
     commands.c \
     trivfs-hooks.c
 

@@ -15,7 +15,7 @@ TESTS = test_cli.sh fuzz.sh test_model test_regressions test_slice test_llm
 
 EXTRA_DIST = test_cli.sh fuzz.sh
 
-check_PROGRAMS = test_model test_regressions test_slice fuzz_nn fuzz_cmd \
+check_PROGRAMS = test_model test_regressions test_slice fuzz_nn fuzz_cmd fuzz_llm \
                  test_llm
 
 # neuron.c is the whole compute core; the test drives it directly,
@@ -24,27 +24,30 @@ check_PROGRAMS = test_model test_regressions test_slice fuzz_nn fuzz_cmd \
 # in turn calls the llm.c core: link all of them together.
 test_model_SOURCES = test_model.c $(top_srcdir)/src/neuron.c \
                     $(top_srcdir)/src/commands.c \
-                    $(top_srcdir)/src/llm.c $(top_srcdir)/src/llm-cmd.c
+                    $(top_srcdir)/src/llm.c $(top_srcdir)/src/llm-cmd.c $(top_srcdir)/src/sha256.c
 test_model_LDADD = -lm
 test_regressions_SOURCES = test_regressions.c $(top_srcdir)/src/neuron.c \
                           $(top_srcdir)/src/commands.c \
                           $(top_srcdir)/src/llm.c \
-                          $(top_srcdir)/src/llm-cmd.c
+                          $(top_srcdir)/src/llm-cmd.c \
+                          $(top_srcdir)/src/sha256.c
 test_regressions_LDADD = -lm
 test_slice_SOURCES = test_slice.c $(top_srcdir)/src/neuron.c \
                      $(top_srcdir)/src/commands.c \
-                     $(top_srcdir)/src/llm.c $(top_srcdir)/src/llm-cmd.c
+                     $(top_srcdir)/src/llm.c $(top_srcdir)/src/llm-cmd.c $(top_srcdir)/src/sha256.c
 test_slice_LDADD = -lm
 
 fuzz_nn_SOURCES = fuzz_nn.c $(top_srcdir)/src/neuron.c \
                    $(top_srcdir)/src/commands.c \
-                   $(top_srcdir)/src/llm.c $(top_srcdir)/src/llm-cmd.c
+                   $(top_srcdir)/src/llm.c $(top_srcdir)/src/llm-cmd.c $(top_srcdir)/src/sha256.c
 fuzz_nn_LDADD = -lm
+fuzz_llm_SOURCES = fuzz_llm.c $(top_srcdir)/src/llm.c $(top_srcdir)/src/sha256.c
+fuzz_llm_LDADD = -lm
 fuzz_cmd_SOURCES = fuzz_cmd.c $(top_srcdir)/src/neuron.c \
                    $(top_srcdir)/src/commands.c \
-                   $(top_srcdir)/src/llm.c $(top_srcdir)/src/llm-cmd.c
+                   $(top_srcdir)/src/llm.c $(top_srcdir)/src/llm-cmd.c $(top_srcdir)/src/sha256.c
 fuzz_cmd_LDADD = -lm
 
 # The generative LLM core (llm.c) is pure C23/POSIX + libm as well.
-test_llm_SOURCES = test_llm.c $(top_srcdir)/src/llm.c
+test_llm_SOURCES = test_llm.c $(top_srcdir)/src/llm.c $(top_srcdir)/src/sha256.c
 test_llm_LDADD = -lm
