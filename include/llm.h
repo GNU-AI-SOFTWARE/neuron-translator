@@ -12,14 +12,14 @@
  */
 
 /** @file llm.h
- *  @brief Character-level generative language model (transformer)
+ *  @brief Generative language model (transformer, phase 1.1 of the roadmap)
  *
- *  A small but real autoregressive language model: byte-level
- *  tokenizer, token + position embeddings, a causal multi-head
- *  self-attention transformer, a vocabulary head, and top-k-free
- *  sampling (argmax or temperature).  Training is a full manual
- *  backpropagation of the cross-entropy loss with SGD, so the model
- *  really learns the corpus instead of echoing it.
+ *  A small but real autoregressive language model: BPE tokenizer (vocab
+ *  up to 8k), token + position embeddings, a causal multi-head
+ *  self-attention transformer with a KV-cache for streaming decode,
+ *  a vocabulary head, and top-k / top-p sampling.  Training is a full
+ *  manual backpropagation of the cross-entropy loss with SGD, so the
+ *  model really learns the corpus instead of echoing it.
  *
  *  Pure C23/POSIX + libm: no Hurd dependency, the suite runs on any
  *  system, exactly like neuron.c.
@@ -38,11 +38,13 @@
  *                                                                           *
  *****************************************************************************/
 
-/* --- Vocabulary: one id per byte, plus three control tokens ------ */
+/* --- Vocabulary: one id per byte, three control tokens, then BPE merges */
 #define LLM_TOK_BOS   256u   /**< beginning of sequence */
 #define LLM_TOK_EOS   257u   /**< end of sequence (stop token) */
 #define LLM_TOK_PAD   258u   /**< padding (never generated) */
-#define LLM_VOCAB     259u
+#define LLM_TOK_FIRST_MERGE 259u
+#define LLM_VOCAB     8192u  /**< 8k BPE vocabulary (roadmap: 8k-32k) */
+#define LLM_BPE_MAX_MERGES (LLM_VOCAB - LLM_TOK_FIRST_MERGE)
 
 /* --- Architecture (kept small: this runs on a Hurd translator) ---- */
 #define LLM_D_MODEL   32u    /**< residual stream width */
@@ -50,11 +52,12 @@
 #define LLM_D_HEAD    (LLM_D_MODEL / LLM_HEADS)
 #define LLM_D_FF      64u    /**< feed-forward hidden width */
 #define LLM_BLOCKS    2u     /**< transformer blocks */
-#define LLM_MAX_SEQ   64u    /**< maximum context length, in tokens */
+#define LLM_MAX_SEQ   4096u  /**< context length in tokens (roadmap: 4k) */
+#define LLM_TRAIN_SEQ 256u   /**< training window: sizes the scratch buffers */
 
 /* --- Model file format -------------------------------------------- */
 #define LLM_FILE_MAGIC    0x4C4C4D31u   /* 'L' 'L' 'M' '1' */
-#define LLM_FILE_VERSION  1u
+#define LLM_FILE_VERSION  2u   /* v2 adds the BPE merge table; v1 = bytes only */
 
 /** Per-block parameter count, in floats: ln1 gamma, Wq, Wk, Wv, Wo,
  *  ln2 gamma, W1, b1, W2, b2. */
@@ -67,6 +70,9 @@
     + LLM_MAX_SEQ * LLM_D_MODEL + LLM_BLOCKS * LLM_BLOCK_FLOATS \
     + LLM_D_MODEL + LLM_VOCAB * LLM_D_MODEL + LLM_VOCAB)
 
+/** KV-cache floats: [BLOCKS][2][LLM_MAX_SEQ][D] (K then V). */
+#define LLM_KV_FLOATS ((size_t)LLM_BLOCKS * 2u * LLM_MAX_SEQ * LLM_D_MODEL)
+
 
 /*****************************************************************************
  *                                                                           *
@@ -74,13 +80,18 @@
  *                                                                           *
  *****************************************************************************/
 
-/** Generative language model.  All parameters and all forward/backward
- *  scratch live in one contiguous memory block (same design as
- *  CompactNeuralNetwork): [params][grads][scratch]. */
+/** Generative language model.  All parameters, gradients, scratch,
+ *  the KV-cache and the BPE merge table live in one contiguous memory
+ *  block (same design as CompactNeuralNetwork). */
 typedef struct LlmModel {
     float *params;        /**< LLM_PARAM_FLOATS parameters */
     float *grads;         /**< same layout, gradients */
-    float *scratch;       /**< forward/backward activations */
+    float *scratch;       /**< forward/backward activations (LLM_TRAIN_SEQ) */
+    float *kv;            /**< [BLOCKS][2][LLM_MAX_SEQ][D] K/V cache */
+    uint16_t *bpe_a;      /**< merge left  ids, LLM_BPE_MAX_MERGES entries */
+    uint16_t *bpe_b;      /**< merge right ids */
+    size_t   n_merges;    /**< active merges (vocab = 259 + n_merges) */
+    size_t   kv_len;      /**< cached positions (decode state) */
     void  *mem;           /**< the single allocated block */
     size_t mem_size;
     bool   initialized;
@@ -122,10 +133,12 @@ void llm_free(LlmModel *m);
 /** @brief Parameter layout (offsets into params[]) */
 LlmLayout llm_layout(void);
 
+/* --- Byte-level tokenizer (low level; BPE sits on top) ------------ */
+
 /**
  * @brief Tokenize text: one id per byte (UTF-8 passes through as bytes)
  * @param text    NUL-terminated text
- * @param ids     output array of at least max_ids bytes
+ * @param ids     output array of at least max_ids entries
  * @param max_ids capacity of ids
  * @return number of ids written (truncated to max_ids)
  */
@@ -137,22 +150,86 @@ size_t llm_tokenize(const char *text, uint16_t *ids, size_t max_ids);
  */
 size_t llm_detokenize(const uint16_t *ids, size_t n, char *out, size_t outsz);
 
+/* --- BPE tokenizer (phase 1.1) ------------------------------------ */
+
+/**
+ * @brief Train a BPE merge table from a corpus (greedy pair counting)
+ *
+ * Starts from bytes and repeatedly merges the most frequent adjacent
+ * pair into id 259, 260, ... until max_merges merges or no pair occurs
+ * twice.  Deterministic: ties break on the smallest pair.
+ *
+ * @param text       corpus (need not be NUL-terminated)
+ * @param len        corpus length in bytes
+ * @param a          output: merge left ids  (capacity max_merges)
+ * @param b          output: merge right ids (capacity max_merges)
+ * @param max_merges capacity of a/b, capped at LLM_BPE_MAX_MERGES
+ * @param n_merges   output: number of merges written
+ * @return 0 on success, -1 on error (errno set)
+ */
+int llm_bpe_train(const char *text, size_t len,
+                  uint16_t *a, uint16_t *b, size_t max_merges,
+                  size_t *n_merges);
+
+/**
+ * @brief Install a BPE merge table into the model (copies the pairs)
+ * @return 0 on success, -1 on error (errno set)
+ */
+int llm_bpe_install(LlmModel *m, const uint16_t *a, const uint16_t *b,
+                    size_t n_merges);
+
+/**
+ * @brief BPE-encode text with the model's merge table (byte fallback
+ *        when the model has no merges)
+ * @return number of ids written (truncated to max_ids)
+ */
+size_t llm_encode(const LlmModel *m, const char *text,
+                  uint16_t *ids, size_t max_ids);
+
+/**
+ * @brief Decode ids (bytes or merge ids) back to text
+ * @return number of bytes written (out is always NUL-terminated)
+ */
+size_t llm_decode(const LlmModel *m, const uint16_t *ids, size_t n,
+                  char *out, size_t outsz);
+
+/* --- Forward / KV-cache -------------------------------------------- */
+
+/* Full forward over a window (n <= LLM_TRAIN_SEQ); test hook, also used
+ * internally by llm_loss/llm_train. */
+void llm_forward(LlmModel *m, const uint16_t *ids, size_t n);
+
+/** @brief Probabilities of scratch row t (test hook) */
+float *llm_probs_row(LlmModel *m, size_t t);
+
+/** @brief Reset the KV-cache (start of a new decode) */
+void llm_kv_reset(LlmModel *m);
+
+/**
+ * @brief Incremental forward of one token at position pos
+ *
+ * Fills the KV-cache entry for pos and the logits/probabilities of
+ * that position in scratch row 0 (LOGIT(m,0,v) / PROB(m,0,v)).
+ * Numerically identical to a full llm_forward() on the same prefix
+ * (verified by test_llm at 1e-5).  pos must be < LLM_MAX_SEQ.
+ */
+void llm_forward_step(LlmModel *m, uint16_t id, size_t pos);
+
 /**
  * @brief Mean cross-entropy loss of the next-token prediction over the
- *        last min(n, LLM_MAX_SEQ) tokens
+ *        last min(n, LLM_TRAIN_SEQ) tokens
  * @return loss in nats, or -1 on error
  */
 double llm_loss(LlmModel *m, const uint16_t *ids, size_t n);
 
 /**
- * @brief Autoregressive generation from a prompt
+ * @brief Autoregressive streaming generation from a prompt
  *
- * Runs the model token by token: forward pass on the current context,
- * sample the next token from the last position (argmax when
- * temperature <= 0, else softmax(logits / temperature) drawn with a
- * deterministic xorshift PRNG), append it, repeat until EOS,
- * max_new_tokens, or the output buffer is full.  When the context
- * reaches LLM_MAX_SEQ the oldest tokens are dropped (sliding window).
+ * The prompt is BPE-encoded, fed token by token through the KV-cache,
+ * then each new token is sampled from the last position with
+ * temperature + top-k + top-p filtering and appended, until EOS,
+ * max_new_tokens, the output buffer is full, or the 4k context is
+ * exhausted.
  *
  * @param m              initialized model
  * @param prompt         NUL-terminated prompt (may be empty: BOS only)
@@ -160,8 +237,22 @@ double llm_loss(LlmModel *m, const uint16_t *ids, size_t n);
  * @param outsz          capacity of out
  * @param max_new_tokens maximum number of tokens to generate
  * @param temperature    0 = argmax (deterministic), > 0 = sampling
+ * @param top_k          keep only the k most likely tokens (0 = off)
+ * @param top_p          nucleus: keep the smallest set with cumulative
+ *                       probability >= top_p (1.0 = off)
  * @param seed           PRNG seed for sampling (ignored when temp <= 0)
  * @return number of bytes written to out (excluding the NUL)
+ */
+size_t llm_generate_ex(LlmModel *m, const char *prompt, char *out,
+                       size_t outsz, size_t max_new_tokens,
+                       double temperature, uint32_t top_k, double top_p,
+                       uint32_t seed);
+
+/**
+ * @brief Autoregressive generation (compatibility wrapper)
+ *
+ * Same as llm_generate_ex() with top_k = 0, top_p = 1.0 (pure
+ * temperature sampling, as in v1).
  */
 size_t llm_generate(LlmModel *m, const char *prompt, char *out,
                     size_t outsz, size_t max_new_tokens,
@@ -173,6 +264,7 @@ size_t llm_generate(LlmModel *m, const char *prompt, char *out,
  * Each step draws a deterministic window of the corpus
  * (offset = step * 13 modulo the corpus length), runs forward +
  * backward on it and applies one SGD update (params -= lr * grads).
+ * Windows are capped at LLM_TRAIN_SEQ tokens.
  *
  * @param m     initialized model
  * @param ids   tokenized corpus
@@ -185,14 +277,15 @@ double llm_train(LlmModel *m, const uint16_t *ids, size_t n,
                  size_t steps, double lr);
 
 /**
- * @brief Save model parameters to a file (.llm format, magic + version)
+ * @brief Save model parameters + BPE table to a file (.llm v2)
  * @return 0 on success, -1 on error (errno set)
  */
 int llm_save(const LlmModel *m, const char *path);
 
 /**
- * @brief Load model parameters from a .llm file; unknown magic/version
- *        is rejected with errno EINVAL and the model is left untouched
+ * @brief Load a .llm file; v1 (byte-level, no merges) and v2 are
+ *        accepted; unknown magic/version is rejected with errno EINVAL
+ *        and the model is left untouched
  * @return 0 on success, -1 on error (errno set)
  */
 int llm_load(LlmModel *m, const char *path);

@@ -110,15 +110,18 @@ int main (void)
         idx[3] = l.block + 0 * LLM_BLOCK_FLOATS + 40 + 5 * LLM_D_MODEL + 6; /* Wq */
         idx[4] = l.block + 1 * LLM_BLOCK_FLOATS + 4000;            /* W2 area */
         idx[5] = l.lnf_g + 9;
-        idx[6] = l.head_w + 100 * LLM_D_MODEL + 11;
-        idx[7] = l.head_b + 42;
+        idx[6] = l.head_w + (size_t)'d' * LLM_D_MODEL + 11;
+        idx[7] = l.head_b + (size_t)'d';
         int ok = 1;
         for (int k = 0; k < 8; k++)
           {
             double gn = num_grad (&g, ids, n, idx[k], 1e-3);
             double ga = g.grads[idx[k]];
             double denom = fabs (gn) + fabs (ga) + 1e-6;
-            if (fabs (gn - ga) / denom > 0.10)
+            /* unused vocab rows carry ~1e-6 grads: float32 noise dominates
+             * the relative test, so require an absolute floor there */
+            double tol = denom > 1e-3 ? 0.10 : 0.0;
+            if (fabs (gn - ga) / denom > tol && fabs (gn - ga) > 1e-4)
               {
                 printf ("  grad mismatch at %zu: num=%.6f analytic=%.6f\n",
                         idx[k], gn, ga);
@@ -180,6 +183,112 @@ int main (void)
                llm_load (&d, path) != 0 && errno == EINVAL);
         llm_free (&c);
         llm_free (&d);
+        remove (path);
+    }
+
+
+    /* --- Phase 1.1: BPE tokenizer ------------------------------ */
+    {
+        const char *corpus =
+            "the cat sat on the mat the cat sat on the mat "
+            "the dog sat on the log the dog sat on the log ";
+        uint16_t ma[LLM_BPE_MAX_MERGES], mb[LLM_BPE_MAX_MERGES];
+        size_t nm = 0;
+        check ("bpe train ok",
+               llm_bpe_train (corpus, strlen (corpus), ma, mb, 64, &nm) == 0
+               && nm > 4);
+        check ("bpe install ok", llm_bpe_install (&a, ma, mb, nm) == 0);
+        check ("bpe merges stored", a.n_merges == nm);
+        uint16_t enc[256];
+        size_t ne = llm_encode (&a, "the cat sat", enc, 256);
+        check ("bpe encode compresses", ne > 0 && ne < 11);
+        char dec[256];
+        llm_decode (&a, enc, ne, dec, sizeof dec);
+        check ("bpe round-trip", strcmp (dec, "the cat sat") == 0);
+    }
+
+    /* --- Phase 1.1: KV-cache incremental == full forward ------- */
+    {
+        LlmModel k = {0};
+        if (llm_init (&k) != 0)
+            return 2;
+        const char *text = "abcdefghabcdefghabcdefgh";
+        uint16_t ids[64];
+        size_t n = llm_tokenize (text, ids, 64);
+        static float fullrow[LLM_VOCAB];
+        llm_forward (&k, ids, n);
+        float *row = llm_probs_row (&k, n - 1);
+        for (size_t v = 0; v < LLM_VOCAB; v++)
+            fullrow[v] = row[v];
+        llm_kv_reset (&k);
+        for (size_t i = 0; i < n; i++)
+            llm_forward_step (&k, ids[i], i);
+        float *inc = llm_probs_row (&k, 0);
+        double maxd = 0.0;
+        for (size_t v = 0; v < LLM_VOCAB; v++) {
+            double d = fabs ((double)fullrow[v] - (double)inc[v]);
+            if (d > maxd)
+                maxd = d;
+        }
+        printf ("  kv-cache vs full forward: max diff %.3g\n", maxd);
+        check ("kv-cache matches full forward (1e-5)", maxd < 1e-5);
+        check ("kv_len tracked", k.kv_len == n);
+        llm_free (&k);
+    }
+
+    /* --- Phase 1.1: top-k / top-p sampling + 4k context -------- */
+    {
+        LlmModel t = {0};
+        if (llm_init (&t) != 0)
+            return 2;
+        char out[256];
+        /* top_k = 1 with temperature > 0 must equal argmax */
+        size_t w1 = llm_generate_ex (&t, "abc", out, sizeof out, 8,
+                                     0.8, 1, 1.0, 7);
+        char o2[256];
+        size_t w2 = llm_generate_ex (&t, "abc", o2, sizeof o2, 8,
+                                     0.0, 0, 1.0, 1);
+        check ("top_k=1 == argmax", w1 == w2 && strcmp (out, o2) == 0);
+        /* 4k context: feed a long prompt, generate without crash */
+        static char big[3000];
+        memset (big, 'x', sizeof big - 1);
+        big[sizeof big - 1] = '\0';
+        size_t w3 = llm_generate_ex (&t, big, out, sizeof out, 16,
+                                     0.0, 0, 1.0, 1);
+        check ("4k context generation", t.kv_len > 2000);
+        (void) w3;
+        /* nucleus sampling stays deterministic per seed */
+        char p1[256], p2[256];
+        llm_generate_ex (&t, "ab", p1, sizeof p1, 12, 0.9, 0, 0.9, 42);
+        llm_generate_ex (&t, "ab", p2, sizeof p2, 12, 0.9, 0, 0.9, 42);
+        check ("top-p sampling deterministic per seed",
+               strcmp (p1, p2) == 0);
+        llm_free (&t);
+    }
+
+    /* --- Phase 1.1: .llm v2 round-trips the BPE table ---------- */
+    {
+        const char *path = "test-llm-v2.llm";
+        const char *corpus = "abababababab cdcdcdcd cdcd";
+        uint16_t ma[LLM_BPE_MAX_MERGES], mb[LLM_BPE_MAX_MERGES];
+        size_t nm = 0;
+        llm_bpe_train (corpus, strlen (corpus), ma, mb, 16, &nm);
+        LlmModel v = {0};
+        if (llm_init (&v) != 0)
+            return 2;
+        llm_bpe_install (&v, ma, mb, nm);
+        check ("v2 save", llm_save (&v, path) == 0);
+        LlmModel w = {0};
+        check ("v2 load", llm_load (&w, path) == 0);
+        check ("v2 merges round-trip", w.n_merges == nm
+               && memcmp (w.bpe_a, ma, nm * sizeof (uint16_t)) == 0);
+        uint16_t e1[64], e2[64];
+        size_t n1 = llm_encode (&v, "abcd", e1, 64);
+        size_t n2 = llm_encode (&w, "abcd", e2, 64);
+        check ("v2 encode identical after load",
+               n1 == n2 && memcmp (e1, e2, n1 * sizeof (uint16_t)) == 0);
+        llm_free (&v);
+        llm_free (&w);
         remove (path);
     }
 

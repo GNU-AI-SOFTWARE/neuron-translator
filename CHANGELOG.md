@@ -18,6 +18,22 @@ format (v2 → v3 → v4 → v5), jamais silencieuse.
 
 ## [Unreleased]
 
+### Ajouté — phase 1.1 (feuille de route Vsora) : cœur LLM moderne
+
+- **BPE** : `llm_bpe_train` (merges gloutons déterministes), `llm_bpe_install`,
+  `llm_encode`/`llm_decode`, vocab 8k (ids 0..255 bytes, 256..258 contrôle,
+  259+ merges) ; commande nœud `bpe <corpus> <n_merges>`
+- **KV-cache + décodage streaming** : `llm_forward_step` (forward incrémental
+  O(pos), identique au forward complet — test à 1e-5, diff mesurée 0),
+  contexte **4k** (`LLM_MAX_SEQ` 64 → 4096), fenêtre d'entraînement
+  `LLM_TRAIN_SEQ` 256 pour borner le scratch
+- **top-k / top-p** : `llm_generate_ex` (température + top-k + nucleus),
+  commande nœud `genx <temp> <topk> <topp> <max> <seed> <prompt...>`
+- **`.llm` v2** : table BPE persistée (rétrocompatible v1 en lecture)
+- `test_llm.c` : +8 tests (BPE round-trip, KV==full, top-k==argmax,
+  contexte 4k, v2 round-trip) — 6/6 `make check` hôte et VM Hurd
+
+
 ### Ajouté (post-0.1.2)
 
 - **Format `.nn` v5 (C2)** : payload v4 + trailer `TRN5` 48 octets

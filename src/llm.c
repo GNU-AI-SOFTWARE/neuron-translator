@@ -53,10 +53,15 @@
 #define B_W2    (B_B1 + LLM_D_FF)               /* [FF][D] */
 #define B_B2    (B_W2 + LLM_D_FF * LLM_D_MODEL) /* [D] */
 
-/* Scratch: [BLOCKS] marks a per-block array. */
-#define SEQ  LLM_MAX_SEQ
+/* Scratch: [BLOCKS] marks a per-block array.  The training window is
+ * LLM_TRAIN_SEQ; the 4k context lives in the KV-cache (see OFF_KV_*). */
+#define SEQ  LLM_TRAIN_SEQ
 #define D    LLM_D_MODEL
 #define BLKSEQ(b, t) ((size_t)(b) * SEQ + (size_t)(t))
+
+/* KV-cache accessors: kv layout [BLOCKS][2][LLM_MAX_SEQ][D], K=0 V=1. */
+#define KVC(mm, bb, which, t, d) ((mm)->kv[(((size_t)(bb) * 2u + (which)) \
+    * LLM_MAX_SEQ + (size_t)(t)) * D + (d)])
 
 #define OFF_X       0u                                        /* [SEQ][D] residual stream */
 #define OFF_XPRE    (OFF_X + SEQ * D)                         /* [BLOCKS][SEQ][D] block input */
@@ -226,12 +231,19 @@ int llm_init(LlmModel *m)
 {
     if (!m) { errno = EINVAL; return -1; }
     LlmModel fresh = {0};
-    fresh.mem_size = (2u * LLM_PARAM_FLOATS + SCRATCH_FLOATS) * sizeof(float);
+    fresh.mem_size = (2u * LLM_PARAM_FLOATS + SCRATCH_FLOATS
+                      + LLM_KV_FLOATS) * sizeof(float)
+                   + 2u * LLM_BPE_MAX_MERGES * sizeof(uint16_t);
     fresh.mem = calloc(1, fresh.mem_size);
     if (!fresh.mem) return -1;
     fresh.params  = fresh.mem;
     fresh.grads   = fresh.params + LLM_PARAM_FLOATS;
     fresh.scratch = fresh.grads + LLM_PARAM_FLOATS;
+    fresh.kv      = fresh.scratch + SCRATCH_FLOATS;
+    fresh.bpe_a   = (uint16_t *)(fresh.kv + LLM_KV_FLOATS);
+    fresh.bpe_b   = fresh.bpe_a + LLM_BPE_MAX_MERGES;
+    fresh.n_merges = 0;
+    fresh.kv_len  = 0;
 
     LlmLayout l = llm_layout();
     /* Weights: deterministic pseudo-random in [-0.2, 0.2], exactly like
@@ -264,6 +276,13 @@ int llm_init(LlmModel *m)
     return 0;
 }
 
+/* KV-cache: forget the decode state. */
+void llm_kv_reset(LlmModel *m)
+{
+    if (m && m->initialized)
+        m->kv_len = 0;
+}
+
 void llm_free(LlmModel *m)
 {
     if (!m) return;
@@ -279,10 +298,16 @@ int llm_save(const LlmModel *m, const char *path)
     if (!m || !m->initialized || !path) { errno = EINVAL; return -1; }
     FILE *f = fopen(path, "wb");
     if (!f) return -1;
-    uint32_t header[3] = { LLM_FILE_MAGIC, LLM_FILE_VERSION, LLM_PARAM_FLOATS };
+    /* v2 header: magic, version, param count, merge count. */
+    uint32_t header[4] = { LLM_FILE_MAGIC, LLM_FILE_VERSION,
+                           LLM_PARAM_FLOATS, (uint32_t)m->n_merges };
     int ok = fwrite(header, sizeof header, 1, f) == 1
           && fwrite(m->params, sizeof(float), LLM_PARAM_FLOATS, f)
-             == LLM_PARAM_FLOATS;
+             == LLM_PARAM_FLOATS
+          && fwrite(m->bpe_a, sizeof(uint16_t), m->n_merges, f)
+             == m->n_merges
+          && fwrite(m->bpe_b, sizeof(uint16_t), m->n_merges, f)
+             == m->n_merges;
     if (fclose(f) != 0)
         ok = 0;
     return ok ? 0 : -1;
@@ -294,10 +319,18 @@ int llm_load(LlmModel *m, const char *path)
     FILE *f = fopen(path, "rb");
     if (!f) return -1;
     uint32_t header[3];
+    uint32_t n_merges = 0;
     if (fread(header, sizeof header, 1, f) != 1
         || header[0] != LLM_FILE_MAGIC
-        || header[1] != LLM_FILE_VERSION
+        || (header[1] != 1u && header[1] != LLM_FILE_VERSION)
         || header[2] != LLM_PARAM_FLOATS) {
+        fclose(f);
+        errno = EINVAL;
+        return -1;
+    }
+    if (header[1] >= 2u
+        && (fread(&n_merges, sizeof n_merges, 1, f) != 1
+            || n_merges > LLM_BPE_MAX_MERGES)) {
         fclose(f);
         errno = EINVAL;
         return -1;
@@ -308,6 +341,14 @@ int llm_load(LlmModel *m, const char *path)
     }
     int ok = fread(m->params, sizeof(float), LLM_PARAM_FLOATS, f)
              == LLM_PARAM_FLOATS;
+    m->n_merges = 0;
+    if (ok && header[1] >= 2u) {
+        ok = fread(m->bpe_a, sizeof(uint16_t), n_merges, f) == n_merges
+          && fread(m->bpe_b, sizeof(uint16_t), n_merges, f) == n_merges;
+        if (ok)
+            m->n_merges = n_merges;
+    }
+    m->kv_len = 0;
     fclose(f);
     if (!ok) { errno = EIO; return -1; }
     return 0;
@@ -346,12 +387,150 @@ size_t llm_detokenize(const uint16_t *ids, size_t n, char *out, size_t outsz)
 
 /*****************************************************************************
  *                                                                           *
+ *                    BPE TOKENIZER (phase 1.1)                              *
+ *                                                                           *
+ *****************************************************************************/
+
+/* Train a merge table: greedy most-frequent-pair merging, ids 259+. */
+int llm_bpe_train(const char *text, size_t len,
+                  uint16_t *a, uint16_t *b, size_t max_merges,
+                  size_t *n_merges)
+{
+    if (!text || !a || !b || !n_merges) { errno = EINVAL; return -1; }
+    if (max_merges > LLM_BPE_MAX_MERGES)
+        max_merges = LLM_BPE_MAX_MERGES;
+    uint16_t *seq = malloc((len ? len : 1) * sizeof *seq);
+    if (!seq) return -1;
+    for (size_t i = 0; i < len; i++)
+        seq[i] = (uint16_t)(unsigned char)text[i];
+    size_t n = len, nm = 0;
+
+    while (nm < max_merges && n >= 2) {
+        /* find the most frequent adjacent pair (count >= 2);
+         * ties break on the smallest (left << 16 | right) — deterministic */
+        size_t best_count = 0;
+        uint32_t best_pair = 0;
+        bool found = false;
+        for (size_t i = 0; i + 1 < n; i++) {
+            uint32_t p = ((uint32_t)seq[i] << 16) | seq[i + 1];
+            size_t c = 0;
+            for (size_t j = 0; j + 1 < n; j++)
+                if ((((uint32_t)seq[j] << 16) | seq[j + 1]) == p)
+                    c++;
+            if (c >= 2
+                && (!found || c > best_count
+                    || (c == best_count && p < best_pair))) {
+                best_count = c;
+                best_pair = p;
+                found = true;
+            }
+        }
+        if (!found)
+            break;
+        uint16_t left = (uint16_t)(best_pair >> 16);
+        uint16_t right = (uint16_t)(best_pair & 0xFFFFu);
+        uint16_t nid = (uint16_t)(LLM_TOK_FIRST_MERGE + nm);
+        a[nm] = left;
+        b[nm] = right;
+        nm++;
+        /* replace all occurrences of (left,right) by nid */
+        size_t w = 0;
+        for (size_t i = 0; i < n; i++) {
+            if (i + 1 < n && seq[i] == left && seq[i + 1] == right) {
+                seq[w++] = nid;
+                i++;
+            } else
+                seq[w++] = seq[i];
+        }
+        n = w;
+    }
+    free(seq);
+    *n_merges = nm;
+    return 0;
+}
+
+int llm_bpe_install(LlmModel *m, const uint16_t *a, const uint16_t *b,
+                    size_t n_merges)
+{
+    if (!m || !m->initialized || !a || !b) { errno = EINVAL; return -1; }
+    if (n_merges > LLM_BPE_MAX_MERGES) { errno = EFBIG; return -1; }
+    memcpy(m->bpe_a, a, n_merges * sizeof *a);
+    memcpy(m->bpe_b, b, n_merges * sizeof *b);
+    m->n_merges = n_merges;
+    return 0;
+}
+
+/* BPE-encode: start from bytes, apply merges in rank order. */
+size_t llm_encode(const LlmModel *m, const char *text,
+                  uint16_t *ids, size_t max_ids)
+{
+    if (!text || !ids || max_ids == 0) return 0;
+    size_t n = llm_tokenize(text, ids, max_ids);
+    if (!m || m->n_merges == 0)
+        return n;
+    for (size_t r = 0; r < m->n_merges; r++) {
+        uint16_t left = m->bpe_a[r], right = m->bpe_b[r];
+        uint16_t nid = (uint16_t)(LLM_TOK_FIRST_MERGE + r);
+        size_t w = 0;
+        for (size_t i = 0; i < n; i++) {
+            if (i + 1 < n && ids[i] == left && ids[i + 1] == right) {
+                if (w < max_ids)
+                    ids[w++] = nid;
+                i++;
+            } else if (w < max_ids)
+                ids[w++] = ids[i];
+        }
+        n = w;
+        if (n < 2)
+            break;
+    }
+    return n;
+}
+
+/* Expand one (possibly merge) id into bytes; returns bytes written. */
+static size_t bpe_expand(const LlmModel *m, uint16_t id,
+                         char *out, size_t outsz)
+{
+    if (id < LLM_TOK_FIRST_MERGE) {
+        if (outsz >= 1 && id < 256u) {
+            out[0] = (char)id;
+            return 1;
+        }
+        return 0;
+    }
+    size_t r = (size_t)(id - LLM_TOK_FIRST_MERGE);
+    if (r >= m->n_merges) return 0;
+    size_t w = 0;
+    w += bpe_expand(m, m->bpe_a[r], out + w, outsz - w);
+    if (w < outsz)
+        w += bpe_expand(m, m->bpe_b[r], out + w, outsz - w);
+    return w;
+}
+
+size_t llm_decode(const LlmModel *m, const uint16_t *ids, size_t n,
+                  char *out, size_t outsz)
+{
+    if (!out || outsz == 0) return 0;
+    size_t w = 0;
+    if (ids && m)
+        for (size_t i = 0; i < n && w + 1 < outsz; i++) {
+            if (ids[i] >= 256u && ids[i] <= 258u)
+                continue;               /* skip BOS/EOS/PAD */
+            w += bpe_expand(m, ids[i], out + w, outsz - w - 1);
+        }
+    out[w] = '\0';
+    return w;
+}
+
+
+/*****************************************************************************
+ *                                                                           *
  *                          FORWARD PASS                                     *
  *                                                                           *
  *****************************************************************************/
 
 /* Forward on ids[0..n-1] (n <= LLM_MAX_SEQ): fills logits[] and probs[]. */
-static void llm_forward(LlmModel *m, const uint16_t *ids, size_t n)
+void llm_forward(LlmModel *m, const uint16_t *ids, size_t n)
 {
     const LlmLayout l = llm_layout();
     const float *P = m->params;
@@ -443,15 +622,110 @@ static double window_loss(LlmModel *m, const uint16_t *ids, size_t n)
     return loss / (double)(n - 1);
 }
 
+/* Test hook: probabilities of scratch row t (public wrapper for tests). */
+float *llm_probs_row(LlmModel *m, size_t t)
+{
+    if (!m || !m->initialized || t >= SEQ)
+        return NULL;
+    return &PROB(m, t, 0);
+}
+
 double llm_loss(LlmModel *m, const uint16_t *ids, size_t n)
 {
     if (!m || !m->initialized || !ids || n < 2) { errno = EINVAL; return -1.0; }
-    if (n > LLM_MAX_SEQ) {
-        ids += n - LLM_MAX_SEQ;
-        n = LLM_MAX_SEQ;
+    if (n > LLM_TRAIN_SEQ) {
+        ids += n - LLM_TRAIN_SEQ;
+        n = LLM_TRAIN_SEQ;
     }
     llm_forward(m, ids, n);
     return window_loss(m, ids, n);
+}
+
+/* Incremental forward of one token at position pos, using the KV-cache
+ * for the anteriores positions: identical math to llm_forward() on the
+ * same prefix, but O(pos) instead of O(pos^2), and the 4k context never
+ * materializes a full attention matrix.  Result row: scratch row 0. */
+void llm_forward_step(LlmModel *m, uint16_t id, size_t pos)
+{
+    const LlmLayout l = llm_layout();
+    const float *P = m->params;
+
+    if (!m || !m->initialized || pos >= LLM_MAX_SEQ)
+        return;
+    if (pos < m->kv_len)          /* rewriting history: start over */
+        m->kv_len = pos;
+
+    for (size_t d = 0; d < D; d++)
+        X(m, 0, d) = P[l.tok_emb + (size_t)id * D + d]
+                   + P[l.pos_emb + pos * D + d];
+
+    for (size_t b = 0; b < LLM_BLOCKS; b++) {
+        const float *bp = P + l.block + b * LLM_BLOCK_FLOATS;
+        float *h1 = &H1(m, b, 0, 0);
+        for (size_t d = 0; d < D; d++)
+            HPRE(m, b, 0, d) = X(m, 0, d);
+        rmsnorm(&X(m, 0, 0), bp + B_LN1G, h1, D);
+        float *q = &Q(m, b, 0, 0);
+        float *k = &KVC(m, b, 0, pos, 0);
+        float *v = &KVC(m, b, 1, pos, 0);
+        matvec(h1, bp + B_WQ, D, D, q);
+        matvec(h1, bp + B_WK, D, D, k);
+        matvec(h1, bp + B_WV, D, D, v);
+
+        const float scale = 1.0f / sqrtf((float)LLM_D_HEAD);
+        /* scores for this position: up to LLM_MAX_SEQ entries, kept on
+         * the stack — the training scratch only has LLM_TRAIN_SEQ rows */
+        float attrow[LLM_MAX_SEQ];
+        for (size_t h = 0; h < LLM_HEADS; h++) {
+            for (size_t s = 0; s <= pos; s++) {
+                float dot = 0.0f;
+                for (size_t d = 0; d < LLM_D_HEAD; d++)
+                    dot += q[h * LLM_D_HEAD + d]
+                         * KVC(m, b, 0, s, h * LLM_D_HEAD + d);
+                attrow[s] = dot * scale;
+            }
+            softmax(attrow, pos + 1);
+            for (size_t d = 0; d < LLM_D_HEAD; d++) {
+                float s = 0.0f;
+                for (size_t u = 0; u <= pos; u++)
+                    s += attrow[u]
+                         * KVC(m, b, 1, u, h * LLM_D_HEAD + d);
+                Z(m, b, 0, h * LLM_D_HEAD + d) = s;
+            }
+        }
+        float *aout = &AOUT(m, b, 0, 0);
+        matvec(&Z(m, b, 0, 0), bp + B_WO, D, D, aout);
+        float *x = &X(m, 0, 0);
+        for (size_t d = 0; d < D; d++) {
+            x[d] += aout[d];
+            HMID(m, b, 0, d) = x[d];
+        }
+        rmsnorm(x, bp + B_LN2G, &H2(m, b, 0, 0), D);
+        matvec(&H2(m, b, 0, 0), bp + B_W1, D, LLM_D_FF, &FF(m, b, 0, 0));
+        for (size_t f = 0; f < LLM_D_FF; f++) {
+            float vv = FF(m, b, 0, f) + bp[B_B1 + f];
+            FF(m, b, 0, f) = vv > 0.0f ? vv : 0.0f;
+        }
+        float ffo[D];
+        matvec(&FF(m, b, 0, 0), bp + B_W2, LLM_D_FF, D, ffo);
+        for (size_t d = 0; d < D; d++)
+            x[d] += ffo[d] + bp[B_B2 + d];
+    }
+
+    for (size_t d = 0; d < D; d++)
+        XFIN(m, 0, d) = X(m, 0, d);
+    rmsnorm(&X(m, 0, 0), P + l.lnf_g, &XF(m, 0, 0), D);
+    for (size_t vv = 0; vv < LLM_VOCAB; vv++) {
+        float s = P[l.head_b + vv];
+        for (size_t d = 0; d < D; d++)
+            s += P[l.head_w + vv * D + d] * XF(m, 0, d);
+        LOGIT(m, 0, vv) = s;
+    }
+    for (size_t vv = 0; vv < LLM_VOCAB; vv++)
+        PROB(m, 0, vv) = LOGIT(m, 0, vv);
+    softmax(&PROB(m, 0, 0), LLM_VOCAB);
+    if (pos + 1 > m->kv_len)
+        m->kv_len = pos + 1;
 }
 
 
@@ -617,11 +891,11 @@ double llm_train(LlmModel *m, const uint16_t *ids, size_t n,
     }
     double last = -1.0;
     for (size_t s = 0; s < steps; s++) {
-        size_t max_off = n > LLM_MAX_SEQ ? n - LLM_MAX_SEQ : 0;
+        size_t max_off = n > LLM_TRAIN_SEQ ? n - LLM_TRAIN_SEQ : 0;
         size_t off = max_off ? (s * 13u) % max_off : 0;
         size_t len = n - off;
-        if (len > LLM_MAX_SEQ)
-            len = LLM_MAX_SEQ;
+        if (len > LLM_TRAIN_SEQ)
+            len = LLM_TRAIN_SEQ;
         llm_forward(m, ids + off, len);
         last = window_loss(m, ids + off, len);
         llm_backward(m, ids + off, len);
@@ -631,59 +905,144 @@ double llm_train(LlmModel *m, const uint16_t *ids, size_t n,
     return last;
 }
 
-size_t llm_generate(LlmModel *m, const char *prompt, char *out,
-                    size_t outsz, size_t max_new_tokens,
-                    double temperature, uint32_t seed)
+/* Sample one token from scratch row 0 with temperature + top-k + top-p.
+ * Control tokens (BOS/EOS/PAD) and merge ids >= 259 whose expansion is
+ * empty are never generated: sampling is restricted to ids < 256 and
+ * to installed merges. */
+static uint16_t sample_token(LlmModel *m, double temperature,
+                             uint32_t top_k, double top_p, uint32_t *rng)
+{
+    float scaled[LLM_VOCAB];
+    size_t nvoc = LLM_TOK_FIRST_MERGE + (m ? m->n_merges : 0);
+    if (nvoc > LLM_VOCAB)
+        nvoc = LLM_VOCAB;
+
+    if (temperature <= 0.0) {          /* argmax */
+        float best = -1.0f;
+        uint16_t next = LLM_TOK_EOS;
+        for (size_t v = 0; v < nvoc; v++)
+            if (v >= 256u && v <= 258u)
+                continue;
+            else if (LOGIT(m, 0, v) > best) {
+                best = LOGIT(m, 0, v);
+                next = (uint16_t)v;
+            }
+        return next;
+    }
+
+    for (size_t v = 0; v < LLM_VOCAB; v++)
+        scaled[v] = LOGIT(m, 0, v) / (float)temperature;
+
+    /* top-k: keep only the k highest logits */
+    if (top_k > 0 && top_k < nvoc) {
+        /* selection by repeated max scan (vocab is small) */
+        bool keep[LLM_VOCAB];
+        memset(keep, 0, sizeof keep);
+        for (uint32_t k = 0; k < top_k; k++) {
+            float best = -1e30f;
+            size_t bi = LLM_VOCAB;
+            for (size_t v = 0; v < nvoc; v++)
+                if (!keep[v] && scaled[v] > best) {
+                    best = scaled[v];
+                    bi = v;
+                }
+            if (bi == LLM_VOCAB)
+                break;
+            keep[bi] = true;
+        }
+        for (size_t v = 0; v < nvoc; v++)
+            if (!keep[v])
+                scaled[v] = -1e30f;
+    }
+    softmax(scaled, nvoc);
+
+    /* top-p (nucleus): zero the tail beyond the cumulative mass */
+    if (top_p > 0.0 && top_p < 1.0) {
+        /* sort indices by descending prob (insertion sort on a copy) */
+        uint16_t order[LLM_VOCAB];
+        for (size_t v = 0; v < nvoc; v++)
+            order[v] = (uint16_t)v;
+        for (size_t i = 1; i < nvoc; i++) {
+            uint16_t key = order[i];
+            float kp = scaled[key];
+            size_t j = i;
+            while (j > 0 && scaled[order[j - 1]] < kp) {
+                order[j] = order[j - 1];
+                j--;
+            }
+            order[j] = key;
+        }
+        double cum = 0.0;
+        for (size_t i = 0; i < nvoc; i++) {
+            cum += scaled[order[i]];
+            if (cum >= top_p && i + 1 < nvoc) {
+                for (size_t j = i + 1; j < nvoc; j++)
+                    scaled[order[j]] = 0.0f;
+                break;
+            }
+        }
+        softmax(scaled, nvoc);
+    }
+
+    float r = prng_float(rng), acc = 0.0f;
+    uint16_t next = LLM_TOK_EOS;
+    for (size_t v = 0; v < nvoc; v++) {
+        if (v >= 256u && v <= 258u)
+            continue;
+        acc += scaled[v];
+        if (r < acc) {
+            next = (uint16_t)v;
+            break;
+        }
+    }
+    return next;
+}
+
+size_t llm_generate_ex(LlmModel *m, const char *prompt, char *out,
+                       size_t outsz, size_t max_new_tokens,
+                       double temperature, uint32_t top_k, double top_p,
+                       uint32_t seed)
 {
     if (!m || !m->initialized || !out || outsz == 0) {
         errno = EINVAL;
         return 0;
     }
     uint16_t ctx[LLM_MAX_SEQ];
-    size_t n = prompt ? llm_tokenize(prompt, ctx, LLM_MAX_SEQ) : 0;
+    size_t n = prompt ? llm_encode(m, prompt, ctx, LLM_MAX_SEQ) : 0;
     if (n == 0)
         ctx[n++] = LLM_TOK_BOS;
     uint32_t rng = seed ? seed : 1u;
     size_t written = 0;
 
+    /* streaming decode: feed the prompt through the KV-cache */
+    llm_kv_reset(m);
+    for (size_t i = 0; i < n; i++)
+        llm_forward_step(m, ctx[i], i);
+
     for (size_t step = 0; step < max_new_tokens; step++) {
-        llm_forward(m, ctx, n);
-        /* Sample from the last position; BOS/PAD are never generated. */
-        float *row = &PROB(m, n - 1, 0);
-        uint16_t next;
-        if (temperature <= 0.0) {
-            float best = -1.0f;
-            next = LLM_TOK_EOS;
-            for (size_t v = 0; v < 256u; v++)   /* bytes only */
-                if (row[v] > best) {
-                    best = row[v];
-                    next = (uint16_t)v;
-                }
-        } else {
-            float scaled[LLM_VOCAB];
-            for (size_t v = 0; v < LLM_VOCAB; v++)
-                scaled[v] = LOGIT(m, n - 1, v) / (float)temperature;
-            softmax(scaled, LLM_VOCAB);
-            float r = prng_float(&rng), acc = 0.0f;
-            next = LLM_TOK_EOS;
-            for (size_t v = 0; v < 256u; v++) {
-                acc += scaled[v];
-                if (r < acc) {
-                    next = (uint16_t)v;
-                    break;
-                }
-            }
-        }
+        uint16_t next = sample_token(m, temperature, top_k, top_p, &rng);
         if (next == LLM_TOK_EOS)
             break;
-        if (n == LLM_MAX_SEQ) {   /* sliding window */
-            memmove(ctx, ctx + 1, (LLM_MAX_SEQ - 1) * sizeof *ctx);
-            n--;
-        }
+        if (n >= LLM_MAX_SEQ)          /* 4k context exhausted */
+            break;
         ctx[n++] = next;
-        if (written + 1 < outsz)
-            out[written++] = (char)(next & 0xFFu);
+        if (written + 1 < outsz) {
+            /* decode just this token (bytes or merge expansion) */
+            char tok[64];
+            size_t tw = llm_decode(m, &next, 1, tok, sizeof tok);
+            for (size_t i = 0; i < tw && written + 1 < outsz; i++)
+                out[written++] = tok[i];
+        }
+        llm_forward_step(m, next, n - 1);
     }
     out[written] = '\0';
     return written;
+}
+
+size_t llm_generate(LlmModel *m, const char *prompt, char *out,
+                    size_t outsz, size_t max_new_tokens,
+                    double temperature, uint32_t seed)
+{
+    return llm_generate_ex(m, prompt, out, outsz, max_new_tokens,
+                           temperature, 0u, 1.0, seed);
 }

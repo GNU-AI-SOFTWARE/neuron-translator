@@ -30,7 +30,8 @@ int network_command(CompactNeuralNetwork *net, const char *data, size_t length)
 
     /* Generative LLM commands are routed to the llm core; they are
      * orthogonal to the sigmoid network commands below. */
-    if (!strncmp(p, "gen ", 4) || !strncmp(p, "train ", 6)
+    if (!strncmp(p, "gen ", 4) || !strncmp(p, "genx ", 5)
+        || !strncmp(p, "bpe ", 4) || !strncmp(p, "train ", 6)
         || !strncmp(p, "llm ", 4)) {
         char *note = NULL;
         size_t note_len = 0;
@@ -376,7 +377,7 @@ int network_status(const CompactNeuralNetwork *net, char **text, size_t *length)
         "  mode rate|prob | fmax 100\n"
         "  slice A:B | slice full  (shard the forward pass, phase E3)\n"
         "  reset\n  save /path/model.nn\n  load /path/model.nn\n"
-        "  gen <prompt>\n  train /path/corpus.txt\n"
+        "  gen <prompt>\n  genx <temp> <topk> <topp> <max> <seed> <prompt...>\n  bpe <corpus> <n_merges>\n  train /path/corpus.txt\n"
         "  llm save /path/model.llm\n  llm load /path/model.llm\n",
         (unsigned)net_input_size(net));
 #undef ADD

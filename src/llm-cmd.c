@@ -94,6 +94,59 @@ int llm_node_command(const char *cmd, char **out, size_t *outlen)
         *outlen = *out ? strlen(*out) : 0;
         return *out ? 0 : ENOMEM;
     }
+    /* genx <temp> <topk> <topp> <max> <seed> <prompt...> — phase 1.1:
+     * streaming KV-cache decode with temperature + top-k + top-p. */
+    if (!strncmp(cmd, "genx ", 5)) {
+        double temp = 0.8;
+        unsigned topk = 0, max = 64, seed = 1;
+        double topp = 1.0;
+        int consumed = 0;
+        if (sscanf(cmd + 5, "%lf %u %lf %u %u %n",
+                   &temp, &topk, &topp, &max, &seed, &consumed) < 5)
+            return EINVAL;
+        const char *prompt = cmd + 5 + consumed;
+        int e = ensure_llm();
+        if (e)
+            return e;
+        size_t w = llm_generate_ex(&g_llm, prompt, g_last, sizeof g_last,
+                                   max, temp, topk, topp, seed);
+        *out = status_line("genx: %zu byte(s) generated", w);
+        *outlen = *out ? strlen(*out) : 0;
+        return *out ? 0 : ENOMEM;
+    }
+    /* bpe <corpus-path> <n_merges> — train and install a BPE table. */
+    if (!strncmp(cmd, "bpe ", 4)) {
+        char path[512];
+        unsigned nmerges = 0;
+        int consumed = 0;
+        if (sscanf(cmd + 4, "%511s %u%n", path, &nmerges, &consumed) < 2
+            || nmerges == 0 || nmerges > LLM_BPE_MAX_MERGES)
+            return EINVAL;
+        size_t len = 0;
+        char *text = read_file(path, &len);
+        if (!text)
+            return errno ? errno : EIO;
+        int e = ensure_llm();
+        if (e) { free(text); return e; }
+        uint16_t *a = malloc(nmerges * sizeof *a);
+        uint16_t *b = malloc(nmerges * sizeof *b);
+        size_t nm = 0;
+        if (!a || !b || llm_bpe_train(text, len, a, b, nmerges, &nm) != 0) {
+            free(text); free(a); free(b);
+            return ENOMEM;
+        }
+        free(text);
+        e = llm_bpe_install(&g_llm, a, b, nm);
+        free(a); free(b);
+        if (e)
+            return e;
+        *out = status_line("bpe %s: %zu merges installed (vocab %zu)",
+                           path, nm, (size_t)(LLM_TOK_FIRST_MERGE + nm));
+        if (*out)
+            snprintf(g_last, sizeof g_last, "%s", *out);
+        *outlen = *out ? strlen(*out) : 0;
+        return *out ? 0 : ENOMEM;
+    }
     if (!strncmp(cmd, "train ", 6)) {
         const char *path = cmd + 6;
         size_t len = 0;
@@ -113,6 +166,8 @@ int llm_node_command(const char *cmd, char **out, size_t *outlen)
         free(ids);
         *out = status_line("train %s: %zu tokens, loss %.4f -> %.4f",
                            path, n, before, after);
+        if (*out)
+            snprintf(g_last, sizeof g_last, "%s", *out);
         *outlen = *out ? strlen(*out) : 0;
         return *out ? 0 : ENOMEM;
     }
@@ -126,6 +181,8 @@ int llm_node_command(const char *cmd, char **out, size_t *outlen)
         if (ok != 0)
             return errno ? errno : EINVAL;
         *out = status_line("llm %s %s: ok", saving ? "save" : "load", path);
+        if (*out)
+            snprintf(g_last, sizeof g_last, "%s", *out);
         *outlen = *out ? strlen(*out) : 0;
         return *out ? 0 : ENOMEM;
     }
