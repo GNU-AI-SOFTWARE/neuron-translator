@@ -9,11 +9,11 @@ AM_CPPFLAGS = -I$(top_srcdir)/include
 AM_CFLAGS = $(C23_CFLAGS) -D_GNU_SOURCE -D_POSIX_C_SOURCE=200809L \
             -Wall -Wextra
 
-TESTS = test_cli.sh $(check_PROGRAMS)
+TESTS = test_cli.sh fuzz.sh test_model test_regressions test_slice
 
-EXTRA_DIST = test_cli.sh
+EXTRA_DIST = test_cli.sh fuzz.sh
 
-check_PROGRAMS = test_model test_regressions test_slice
+check_PROGRAMS = test_model test_regressions test_slice fuzz_nn fuzz_cmd
 
 # neuron.c is the whole compute core; the test drives it directly,
 # the way an external trainer would drive the .nn contract.
@@ -25,3 +25,10 @@ test_regressions_LDADD = -lm
 test_slice_SOURCES = test_slice.c $(top_srcdir)/src/neuron.c \
                      $(top_srcdir)/src/commands.c
 test_slice_LDADD = -lm
+
+fuzz_nn_SOURCES = fuzz_nn.c $(top_srcdir)/src/neuron.c \
+                   $(top_srcdir)/src/commands.c
+fuzz_nn_LDADD = -lm
+fuzz_cmd_SOURCES = fuzz_cmd.c $(top_srcdir)/src/neuron.c \
+                   $(top_srcdir)/src/commands.c
+fuzz_cmd_LDADD = -lm
