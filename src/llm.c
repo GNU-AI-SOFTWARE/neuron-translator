@@ -246,6 +246,8 @@ int llm_init(LlmModel *m)
     fresh.bpe_b   = fresh.bpe_a + LLM_BPE_MAX_MERGES;
     fresh.n_merges = 0;
     fresh.kv_len  = 0;
+    fresh.blk_lo  = 0;
+    fresh.blk_hi  = LLM_BLOCKS - 1;
 
     LlmLayout l = llm_layout();
     /* Weights: deterministic pseudo-random in [-0.2, 0.2], exactly like
@@ -734,11 +736,34 @@ double llm_loss(LlmModel *m, const uint16_t *ids, size_t n)
     return window_loss(m, ids, n);
 }
 
+static uint16_t sample_token(LlmModel *m, double temperature,
+                             uint32_t top_k, double top_p, uint32_t *rng);
+
 /* Incremental forward of one token at position pos, using the KV-cache
  * for the anteriores positions: identical math to llm_forward() on the
  * same prefix, but O(pos) instead of O(pos^2), and the 4k context never
  * materializes a full attention matrix.  Result row: scratch row 0. */
-void llm_forward_step(LlmModel *m, uint16_t id, size_t pos)
+int llm_slice(LlmModel *m, unsigned lo, unsigned hi)
+{
+    if (!m || !m->initialized || lo > hi || hi >= LLM_BLOCKS) {
+        errno = EINVAL;
+        return -1;
+    }
+    m->blk_lo = lo;
+    m->blk_hi = hi;
+    m->kv_len = 0;                 /* new range: reset the decode state */
+    return 0;
+}
+
+float *llm_hidden_row(LlmModel *m)
+{
+    if (!m || !m->initialized)
+        return NULL;
+    return &X(m, 0, 0);
+}
+
+void llm_forward_step_x(LlmModel *m, const float *xin, uint16_t id,
+                        size_t pos)
 {
     const LlmLayout l = llm_layout();
     const float *P = m->params;
@@ -748,11 +773,18 @@ void llm_forward_step(LlmModel *m, uint16_t id, size_t pos)
     if (pos < m->kv_len)          /* rewriting history: start over */
         m->kv_len = pos;
 
-    for (size_t d = 0; d < D; d++)
-        X(m, 0, d) = P[l.tok_emb + (size_t)id * D + d]
-                   + P[l.pos_emb + pos * D + d];
+    if (xin && m->blk_lo > 0)
+        for (size_t d = 0; d < D; d++)
+            X(m, 0, d) = xin[d];  /* hidden vector from the previous shard */
+    else if (m->blk_lo == 0)
+        for (size_t d = 0; d < D; d++)
+            X(m, 0, d) = P[l.tok_emb + (size_t)id * D + d]
+                       + P[l.pos_emb + pos * D + d];
+    else
+        for (size_t d = 0; d < D; d++)
+            X(m, 0, d) = xin ? xin[d] : 0.0f;
 
-    for (size_t b = 0; b < LLM_BLOCKS; b++) {
+    for (size_t b = m->blk_lo; b <= m->blk_hi; b++) {
         const float *bp = P + l.block + b * LLM_BLOCK_FLOATS;
         float *h1 = &H1(m, b, 0, 0);
         for (size_t d = 0; d < D; d++)
@@ -805,20 +837,35 @@ void llm_forward_step(LlmModel *m, uint16_t id, size_t pos)
             x[d] += ffo[d] + bp[B_B2 + d];
     }
 
-    for (size_t d = 0; d < D; d++)
-        XFIN(m, 0, d) = X(m, 0, d);
-    rmsnorm(&X(m, 0, 0), P + l.lnf_g, &XF(m, 0, 0), D);
-    for (size_t vv = 0; vv < LLM_VOCAB; vv++) {
-        float s = P[l.head_b + vv];
+    if (m->blk_hi == LLM_BLOCKS - 1) {
+        /* last shard also applies the final norm + head */
         for (size_t d = 0; d < D; d++)
-            s += P[l.head_w + vv * D + d] * XF(m, 0, d);
-        LOGIT(m, 0, vv) = s;
+            XFIN(m, 0, d) = X(m, 0, d);
+        rmsnorm(&X(m, 0, 0), P + l.lnf_g, &XF(m, 0, 0), D);
+        for (size_t vv = 0; vv < LLM_VOCAB; vv++) {
+            float s = P[l.head_b + vv];
+            for (size_t d = 0; d < D; d++)
+                s += P[l.head_w + vv * D + d] * XF(m, 0, d);
+            LOGIT(m, 0, vv) = s;
+        }
+        for (size_t vv = 0; vv < LLM_VOCAB; vv++)
+            PROB(m, 0, vv) = LOGIT(m, 0, vv);
+        softmax(&PROB(m, 0, 0), LLM_VOCAB);
     }
-    for (size_t vv = 0; vv < LLM_VOCAB; vv++)
-        PROB(m, 0, vv) = LOGIT(m, 0, vv);
-    softmax(&PROB(m, 0, 0), LLM_VOCAB);
     if (pos + 1 > m->kv_len)
         m->kv_len = pos + 1;
+}
+
+void llm_forward_step(LlmModel *m, uint16_t id, size_t pos)
+{
+    llm_forward_step_x(m, NULL, id, pos);
+}
+
+uint16_t llm_sample_row0(LlmModel *m, double temperature, uint32_t top_k,
+                         double top_p, uint32_t seed)
+{
+    uint32_t rng = seed ? seed : 1u;
+    return sample_token(m, temperature, top_k, top_p, &rng);
 }
 
 

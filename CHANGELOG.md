@@ -18,6 +18,16 @@ format (v2 → v3 → v4 → v5), jamais silencieuse.
 
 ## [Unreleased]
 
+### Ajouté — phase 1.5 (feuille de route Vsora) : sharding pipeline du transformer
+
+- `llm_slice(lo,hi)` + `llm_forward_step_x(xin, id, pos)` : forward
+  incrémental restreint à une plage de blocs, le vecteur hidden (D=32)
+  passé entre shards ; `llm_hidden_row`, `llm_sample_row0`
+- commandes nœud : `llm slice A:B`, `llm kvreset`, `llm step <pos> token|vec`,
+  `llm sample`, `llm tok2text` ; statut publie `LLM hidden (last):` (%.9g,
+  round-trip float32 exact) et `LLM next:`
+- test_llm.c : pipeline split == forward complet (diff max 0)
+
 ### Ajouté — phase 1.4 (feuille de route Vsora) : `.llm` v3 scellé et transactionnel
 
 - **SHA-256 interne** (`src/sha256.c`, FIPS 180-4, testé sur le vecteur « abc »)

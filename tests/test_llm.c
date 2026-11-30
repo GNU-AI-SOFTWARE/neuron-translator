@@ -421,6 +421,52 @@ int main (void)
         remove (path);
     }
 
+    /* --- Phase 1.5: pipeline split == full forward -------------- */
+    {
+        LlmModel p = {0};
+        if (llm_init (&p) != 0)
+            return 2;
+        const char *text = "abcdefghabcdefghabcdefgh";
+        uint16_t ids[64];
+        size_t n = llm_tokenize (text, ids, 64);
+        /* full decode */
+        static float full[LLM_VOCAB];
+        llm_kv_reset (&p);
+        for (size_t i = 0; i < n; i++)
+            llm_forward_step (&p, ids[i], i);
+        float *row = llm_probs_row (&p, 0);
+        for (size_t v = 0; v < LLM_VOCAB; v++)
+            full[v] = row[v];
+        /* pipeline: block 0 on "shard 1", block 1 + head on "shard 2" */
+        LlmModel s1 = {0}, s2 = {0};
+        llm_init (&s1);
+        llm_init (&s2);
+        memcpy (s1.params, p.params, LLM_PARAM_FLOATS * sizeof (float));
+        memcpy (s2.params, p.params, LLM_PARAM_FLOATS * sizeof (float));
+        llm_slice (&s1, 0, 0);
+        llm_slice (&s2, 1, LLM_BLOCKS - 1);
+        for (size_t i = 0; i < n; i++) {
+            llm_forward_step_x (&s1, NULL, ids[i], i);
+            float *h = llm_hidden_row (&s1);
+            float xin[LLM_D_MODEL];
+            for (size_t d = 0; d < LLM_D_MODEL; d++)
+                xin[d] = h[d];
+            llm_forward_step_x (&s2, xin, 0, i);
+        }
+        float *prow = llm_probs_row (&s2, 0);
+        double maxd = 0.0;
+        for (size_t v = 0; v < LLM_VOCAB; v++) {
+            double d = fabs ((double)full[v] - (double)prow[v]);
+            if (d > maxd)
+                maxd = d;
+        }
+        printf ("  pipeline vs full: max diff %.3g\n", maxd);
+        check ("pipeline split matches full forward (1e-6)", maxd < 1e-6);
+        llm_free (&p);
+        llm_free (&s1);
+        llm_free (&s2);
+    }
+
     llm_free (&a);
     llm_free (&b);
 

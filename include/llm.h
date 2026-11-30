@@ -103,6 +103,9 @@ typedef struct LlmModel {
     double   train_loss;  /**< final loss of the last training run */
     int64_t  train_at;    /**< unix time of the last training run */
     bool     has_train_info;
+    /* phase 1.5: pipeline-parallel block range (sharding between /llm) */
+    unsigned blk_lo;      /**< first transformer block run locally */
+    unsigned blk_hi;      /**< last transformer block run locally */
     void  *mem;           /**< the single allocated block */
     size_t mem_size;
     bool   initialized;
@@ -215,6 +218,33 @@ float *llm_probs_row(LlmModel *m, size_t t);
 
 /** @brief Reset the KV-cache (start of a new decode) */
 void llm_kv_reset(LlmModel *m);
+
+/**
+ * @brief Restrict the model to a block range (phase 1.5 sharding)
+ * @param lo first block, hi last block (0 <= lo <= hi < LLM_BLOCKS)
+ * @return 0 on success, -1 on error (errno EINVAL)
+ */
+int llm_slice(LlmModel *m, unsigned lo, unsigned hi);
+
+/**
+ * @brief Incremental forward over the configured block range.
+ *
+ * If xin is NULL and blk_lo == 0, the input is the embedding of token
+ * id at position pos; otherwise xin is the D-wide hidden vector coming
+ * from the previous shard.  The KV-cache of the covered blocks is
+ * updated; when blk_hi == LLM_BLOCKS-1 the head is also applied and
+ * scratch row 0 holds the next-token probabilities.  The output hidden
+ * vector is llm_hidden_row().
+ */
+void llm_forward_step_x(LlmModel *m, const float *xin, uint16_t id,
+                        size_t pos);
+
+/** @brief Output hidden vector of the last llm_forward_step_x (D floats) */
+float *llm_hidden_row(LlmModel *m);
+
+/** @brief Sample the next token from scratch row 0 (phase 1.5) */
+uint16_t llm_sample_row0(LlmModel *m, double temperature, uint32_t top_k,
+                         double top_p, uint32_t seed);
 
 /**
  * @brief Incremental forward of one token at position pos

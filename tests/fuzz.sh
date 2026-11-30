@@ -64,7 +64,7 @@ import hashlib
 # LLM_PARAM_FLOATS = 8192*32 + 4096*32 + 2*8352 + 32 + 8192*32 + 8192
 NPAR = 8192*32 + 4096*32 + 2*8352 + 32 + 8192*32 + 8192
 params = struct.pack('<%df' % NPAR, *([0.01] * NPAR))
-merges = struct.pack('<8H', 97, 98, 98, 99, 99, 100, 100, 101)
+merges = struct.pack('<4H', 97, 98, 99, 100) + struct.pack('<4H', 98, 99, 100, 101)  # a-block then b-block
 ti = struct.pack('<dQdq', 0.05, 10, 0.5, 1767225600)
 open(os.path.join(d, 'seed-v1.llm'), 'wb').write(
     struct.pack('<III', 0x4C4C4D31, 1, NPAR) + params)

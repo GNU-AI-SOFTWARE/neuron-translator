@@ -369,6 +369,20 @@ int network_status(const CompactNeuralNetwork *net, char **text, size_t *length)
     const char *gen = llm_last_output();
     if (gen && *gen)
         ADD("\nLLM generation (last):\n  %s\n", gen);
+    /* phase 1.5: pipeline shard outputs, machine-readable for the
+     * orchestrator (%.9g round-trips float32 exactly) */
+    {
+        float h[LLM_CMD_HIDDEN_MAX];
+        size_t hn = llm_last_hidden(h, LLM_CMD_HIDDEN_MAX);
+        if (hn) {
+            ADD("LLM hidden (last):");
+            for (size_t i = 0; i < hn; i++)
+                ADD(" %.9g", (double)h[i]);
+            ADD("\n");
+        }
+        if (llm_has_next())
+            ADD("LLM next: %u\n", (unsigned)llm_last_next());
+    }
     ADD("\nCommands (one complete command per write):\n"
         "  topology 10,20,5 [rec 20:10]\n"
         "  topology-sparse 1000000,1000000,1000 [nnz]\n"
@@ -377,7 +391,7 @@ int network_status(const CompactNeuralNetwork *net, char **text, size_t *length)
         "  mode rate|prob | fmax 100\n"
         "  slice A:B | slice full  (shard the forward pass, phase E3)\n"
         "  reset\n  save /path/model.nn\n  load /path/model.nn\n"
-        "  gen <prompt>\n  genx <temp> <topk> <topp> <max> <seed> <prompt...>\n  bpe <corpus> <n_merges>\n  train /path/corpus.txt\n"
+        "  gen <prompt>\n  llm slice A:B | llm kvreset | llm step <pos> token <id> | llm step <pos> vec ... | llm sample <t> <k> <p> <seed> | llm tok2text i,...\n  genx <temp> <topk> <topp> <max> <seed> <prompt...>\n  bpe <corpus> <n_merges>\n  train /path/corpus.txt\n"
         "  llm save /path/model.llm\n  llm load /path/model.llm\n",
         (unsigned)net_input_size(net));
 #undef ADD

@@ -24,6 +24,11 @@
 static LlmModel g_llm;
 static int g_llm_ready;
 static char g_last[4096];
+/* phase 1.5: last pipeline step results */
+static float g_hidden[LLM_D_MODEL];
+static size_t g_hidden_n;
+static uint16_t g_next;
+static int g_next_valid;
 
 static int ensure_llm(void)
 {
@@ -38,6 +43,24 @@ static int ensure_llm(void)
 const char *llm_last_output(void)
 {
     return g_last;
+}
+
+size_t llm_last_hidden(float *out, size_t cap)
+{
+    size_t n = g_hidden_n < cap ? g_hidden_n : cap;
+    for (size_t i = 0; i < n; i++)
+        out[i] = g_hidden[i];
+    return g_hidden_n;
+}
+
+uint16_t llm_last_next(void)
+{
+    return g_next;
+}
+
+int llm_has_next(void)
+{
+    return g_next_valid;
 }
 
 /* Read a whole text file (bounded), NUL-terminated. */
@@ -183,6 +206,123 @@ int llm_node_command(const char *cmd, char **out, size_t *outlen)
         *out = status_line("llm %s %s: ok", saving ? "save" : "load", path);
         if (*out)
             snprintf(g_last, sizeof g_last, "%s", *out);
+        *outlen = *out ? strlen(*out) : 0;
+        return *out ? 0 : ENOMEM;
+    }
+    /* llm slice A:B — pipeline shard block range (phase 1.5) */
+    if (!strncmp(cmd, "llm slice ", 10)) {
+        unsigned lo, hi;
+        if (sscanf(cmd + 10, "%u:%u", &lo, &hi) != 2)
+            return EINVAL;
+        int e = ensure_llm();
+        if (e)
+            return e;
+        if (llm_slice(&g_llm, lo, hi) != 0)
+            return EINVAL;
+        *out = status_line("llm slice %u:%u: ok", lo, hi);
+        if (*out)
+            snprintf(g_last, sizeof g_last, "%s", *out);
+        *outlen = *out ? strlen(*out) : 0;
+        return *out ? 0 : ENOMEM;
+    }
+    /* llm kvreset */
+    if (!strcmp(cmd, "llm kvreset")) {
+        int e = ensure_llm();
+        if (e)
+            return e;
+        llm_kv_reset(&g_llm);
+        g_hidden_n = 0;
+        g_next = 0;
+        g_next_valid = 0;
+        *out = status_line("llm kvreset: ok");
+        if (*out)
+            snprintf(g_last, sizeof g_last, "%s", *out);
+        *outlen = *out ? strlen(*out) : 0;
+        return *out ? 0 : ENOMEM;
+    }
+    /* llm step <pos> token <id> | llm step <pos> vec v0,...,vN */
+    if (!strncmp(cmd, "llm step ", 9)) {
+        unsigned pos;
+        int consumed = 0;
+        if (sscanf(cmd + 9, "%u %n", &pos, &consumed) != 1)
+            return EINVAL;
+        const char *mode = cmd + 9 + consumed;
+        int e = ensure_llm();
+        if (e)
+            return e;
+        float xin[LLM_D_MODEL];
+        uint16_t id = 0;
+        if (!strncmp(mode, "token ", 6)) {
+            unsigned tid;
+            if (sscanf(mode + 6, "%u", &tid) != 1 || tid >= LLM_VOCAB)
+                return EINVAL;
+            id = (uint16_t)tid;
+            llm_forward_step_x(&g_llm, NULL, id, pos);
+        } else if (!strncmp(mode, "vec ", 4)) {
+            const char *p = mode + 4;
+            size_t n = 0;
+            while (*p && n < LLM_D_MODEL) {
+                char *end;
+                double v = strtod(p, &end);
+                if (end == p)
+                    break;
+                xin[n++] = (float)v;
+                p = end;
+                while (*p == ',' || *p == ' ')
+                    p++;
+            }
+            if (n != LLM_D_MODEL)
+                return EINVAL;
+            llm_forward_step_x(&g_llm, xin, 0, pos);
+        } else
+            return EINVAL;
+        float *h = llm_hidden_row(&g_llm);
+        g_hidden_n = LLM_D_MODEL;
+        for (size_t i = 0; i < LLM_D_MODEL; i++)
+            g_hidden[i] = h[i];
+        *out = status_line("llm step %u: ok", pos);
+        if (*out)
+            snprintf(g_last, sizeof g_last, "%s", *out);
+        *outlen = *out ? strlen(*out) : 0;
+        return *out ? 0 : ENOMEM;
+    }
+    /* llm sample <temp> <topk> <topp> <seed> */
+    if (!strncmp(cmd, "llm sample ", 11)) {
+        double temp, topp;
+        unsigned topk, seed;
+        if (sscanf(cmd + 11, "%lf %u %lf %u", &temp, &topk, &topp, &seed) != 4)
+            return EINVAL;
+        int e = ensure_llm();
+        if (e)
+            return e;
+        g_next = llm_sample_row0(&g_llm, temp, topk, topp, seed);
+        g_next_valid = 1;
+        *out = status_line("llm sample: next=%u", g_next);
+        if (*out)
+            snprintf(g_last, sizeof g_last, "%s", *out);
+        *outlen = *out ? strlen(*out) : 0;
+        return *out ? 0 : ENOMEM;
+    }
+    /* llm tok2text i0,i1,... */
+    if (!strncmp(cmd, "llm tok2text ", 13)) {
+        uint16_t ids[256];
+        size_t n = 0;
+        const char *p = cmd + 13;
+        while (*p && n < 256) {
+            char *end;
+            unsigned long v = strtoul(p, &end, 10);
+            if (end == p)
+                break;
+            ids[n++] = (uint16_t)v;
+            p = end;
+            while (*p == ',' || *p == ' ')
+                p++;
+        }
+        int e = ensure_llm();
+        if (e)
+            return e;
+        llm_decode(&g_llm, ids, n, g_last, sizeof g_last);
+        *out = status_line("llm tok2text: %zu token(s)", n);
         *outlen = *out ? strlen(*out) : 0;
         return *out ? 0 : ENOMEM;
     }
