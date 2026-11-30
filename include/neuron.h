@@ -198,6 +198,13 @@ typedef struct CompactNeuralNetwork {
     int rec_dst;                    /**< Destination layer index */
     size_t total_rec_weights;       /**< rec layer size products */
     float *rec_weights;             /**< Dense recurrent weights */
+    /* Sharding (phase E3): active compute range [slice_first, slice_last]
+     * (1-based layer indices).  0 means "unset" = the full range
+     * 1..layer_count-1.  With a slice active, the input width is the size
+     * of layer slice_first-1 and the output is layer slice_last, so one
+     * model can be chained across several /llm nodes. */
+    uint8_t slice_first;            /**< First computed layer, 0 = 1 */
+    uint8_t slice_last;             /**< Last computed layer, 0 = last */
 } CompactNeuralNetwork;
 
 /* Layer-size / input / output accessors that work for both dense (v2)
@@ -215,6 +222,25 @@ static inline uint32_t net_output_size(const CompactNeuralNetwork *net)
 {
     return net->sparse ? net->wide_sizes[net->topology.layer_count - 1]
                        : net->topology.output_size;
+}
+
+/* Sharding (phase E3): active compute range and its I/O widths. */
+static inline uint8_t net_slice_first(const CompactNeuralNetwork *net)
+{
+    return net->slice_first ? net->slice_first : 1;
+}
+static inline uint8_t net_slice_last(const CompactNeuralNetwork *net)
+{
+    return net->slice_last ? net->slice_last
+                           : (uint8_t)(net->topology.layer_count - 1);
+}
+static inline uint32_t net_slice_in_size(const CompactNeuralNetwork *net)
+{
+    return net_layer_size(net, (uint8_t)(net_slice_first(net) - 1));
+}
+static inline uint32_t net_slice_out_size(const CompactNeuralNetwork *net)
+{
+    return net_layer_size(net, net_slice_last(net));
 }
 
 

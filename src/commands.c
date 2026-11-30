@@ -126,6 +126,39 @@ int network_command(CompactNeuralNetwork *net, const char *data, size_t length)
             error = 0;
             goto done;
         }
+        if (!strcmp(p, "slice")) {
+            /* Phase E3 (sharding): restrict the forward pass to the
+             * layer range A:B.  "slice full" (or "slice 0") restores the
+             * full range.  Input width becomes layer A-1's size, output
+             * becomes layer B's size — this is how one model is chained
+             * across several /llm nodes. */
+            if (!net->initialized) { error = EINVAL; goto done; }
+            if (!strcmp(argument, "full") || !strcmp(argument, "0")) {
+                net->slice_first = 0;
+                net->slice_last = 0;
+                error = 0;
+                goto done;
+            }
+            char *colon = strchr(argument, ':');
+            if (!colon) { error = EINVAL; goto done; }
+            *colon = '\0';
+            char *end;
+            long a = strtol(argument, &end, 10);
+            if (end == argument || *end) { error = EINVAL; goto done; }
+            long b = strtol(colon + 1, &end, 10);
+            if (end == colon + 1 || *end) { error = EINVAL; goto done; }
+            int lc = net->topology.layer_count;
+            if (a < 1 || b < a || b > lc - 1) { error = EINVAL; goto done; }
+            /* The input buffer holds the original input layer (dense:
+             * the widest layer); reject a slice whose input would not
+             * fit (sparse models keep wide_sizes[0]). */
+            if (net_slice_in_size(net) > net_input_size(net)
+                && net->sparse) { error = EINVAL; goto done; }
+            net->slice_first = (uint8_t)a;
+            net->slice_last = (uint8_t)b;
+            error = 0;
+            goto done;
+        }
         if (!strcmp(p, "topology") || !strcmp(p, "topology-sparse")) {
             /* Phase 4: 32-bit layer sizes.  "topology" auto-selects the
              * sparse (v3) initializer when a layer exceeds the dense
@@ -261,6 +294,9 @@ int network_status(const CompactNeuralNetwork *net, char **text, size_t *length)
         ADD(", %u", (unsigned)net_layer_size(net, (uint8_t)i));
     if (net->sparse)
         ADD(" (sparse v3, nnz=%zu)", net->nnz);
+    ADD("\nSlice: %u:%u (input %u, output %u)\n",
+        (unsigned)net_slice_first(net), (unsigned)net_slice_last(net),
+        (unsigned)net_slice_in_size(net), (unsigned)net_slice_out_size(net));
     ADD("\n\nMemory: %.2f KB, Neurons: %zu, Weights: %zu\n\n"
         "Parameters: %zu logical%s\n  Reset Potential: %.2f mV\n\nOutput:\n",
         (double)net->memory_block_size / 1024, net->total_neurons,
@@ -268,7 +304,7 @@ int network_status(const CompactNeuralNetwork *net, char **text, size_t *length)
         net->total_weights + net->total_biases,
         net->sparse ? " (sparse)" : "",
         (double)net->topology.reset_potential);
-    for (size_t i = 0; i < net_output_size(net); i++)
+    for (size_t i = 0; i < net_slice_out_size(net); i++)
         ADD("  [%zu]: %.6f\n", i, (double)net->output_buffer[i]);
     ADD("\nDynamics (v4): tau=%.1f ms, dt=%.1f ms, mode=%s%s, "
         "last input=%lld.%09lld, energy=%.0f%s\n",
@@ -284,6 +320,7 @@ int network_status(const CompactNeuralNetwork *net, char **text, size_t *length)
         "  input v1,...,v%u\n"
         "  tau 20.0 | dt 1.0 | mod 1.0,1.2,0.8 | energy 100\n"
         "  mode rate|prob | fmax 100\n"
+        "  slice A:B | slice full  (shard the forward pass, phase E3)\n"
         "  reset\n  save /path/model.nn\n  load /path/model.nn\n",
         net->forward_pass_count, net->neuron_activations,
         (unsigned)net_input_size(net));

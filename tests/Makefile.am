@@ -13,7 +13,7 @@ TESTS = test_cli.sh $(check_PROGRAMS)
 
 EXTRA_DIST = test_cli.sh
 
-check_PROGRAMS = test_model test_regressions
+check_PROGRAMS = test_model test_regressions test_slice
 
 # neuron.c is the whole compute core; the test drives it directly,
 # the way an external trainer would drive the .nn contract.
@@ -22,3 +22,6 @@ test_model_LDADD = -lm
 test_regressions_SOURCES = test_regressions.c $(top_srcdir)/src/neuron.c \
                           $(top_srcdir)/src/commands.c
 test_regressions_LDADD = -lm
+test_slice_SOURCES = test_slice.c $(top_srcdir)/src/neuron.c \
+                     $(top_srcdir)/src/commands.c
+test_slice_LDADD = -lm

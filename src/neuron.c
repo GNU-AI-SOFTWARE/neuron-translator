@@ -199,7 +199,12 @@ static int network_allocate(CompactNeuralNetwork *net,
     size_t energy_size   = net->total_neurons * sizeof(float);
     size_t weights_size = net->total_weights * sizeof(float);
     size_t biases_size = net->total_biases * sizeof(float);
-    size_t input_size = layer_sizes[0] * sizeof(float);
+    /* Phase E3 (sharding): the input buffer must hold the widest layer,
+     * because a slice A:B with A > 1 takes its input from layer A-1. */
+    size_t max_layer = layer_sizes[0];
+    for (uint8_t i = 1; i < layer_count; i++)
+        if (layer_sizes[i] > max_layer) max_layer = layer_sizes[i];
+    size_t input_size = max_layer * sizeof(float);
     size_t output_size = layer_sizes[layer_count - 1] * sizeof(float);
     
     net->memory_block_size = voltages_size + state_size + prev_state_size +
@@ -234,6 +239,8 @@ static int network_allocate(CompactNeuralNetwork *net,
     net->total_rec_weights = 0;
     net->rec_src = -1;
     net->rec_dst = -1;
+    net->slice_first = 0;
+    net->slice_last = 0;
     memset(net->memory_block, 0, net->memory_block_size);
     net->initialized = true;
     return 0;
@@ -466,6 +473,8 @@ int network_init_sparse(CompactNeuralNetwork *current, uint8_t layer_count,
     net->rec_dst = -1;
     net->total_rec_weights = 0;
     net->rec_weights = NULL;
+    net->slice_first = 0;
+    net->slice_last = 0;
 
     net->initialized = true;
     net->needs_reset = false;
@@ -557,12 +566,14 @@ void network_forward(CompactNeuralNetwork *net)
         memcpy(net->prev_state, net->state,
                net->total_neurons * sizeof(float));
 
-    /* Copy input buffer to first layer voltages AND leaky state */
+    /* Copy input buffer to the first COMPUTED layer's voltages and state
+     * (phase E3: with a slice A:B active, that layer is A-1's successor). */
     if (net->input_buffer) {
-        size_t in = net_input_size(net);
-        memcpy(net->voltages, net->input_buffer, in * sizeof(float));
+        size_t in = net_slice_in_size(net);
+        size_t in_offset = net->layer_offsets[net_slice_first(net) - 1];
+        memcpy(net->voltages + in_offset, net->input_buffer, in * sizeof(float));
         if (net->state)
-            memcpy(net->state, net->input_buffer, in * sizeof(float));
+            memcpy(net->state + in_offset, net->input_buffer, in * sizeof(float));
     }
 
     /* Leaky decay factor: state = (1 - dt/tau) * state + input */
@@ -570,8 +581,9 @@ void network_forward(CompactNeuralNetwork *net)
     if (!(leak >= 0.0)) leak = 0.0;          /* tau <= dt: no memory */
     if (leak > 1.0) leak = 1.0;
 
-    /* Process each layer (starting from first hidden layer) */
-    for (int layer = 1; layer < net->topology.layer_count; layer++) {
+    /* Process each computed layer (phase E3: the slice range when set) */
+    for (int layer = net_slice_first(net);
+         layer <= net_slice_last(net); layer++) {
         size_t prev_size = net_layer_size(net, layer - 1);
         size_t curr_size = net_layer_size(net, layer);
         size_t prev_offset = net->layer_offsets[layer - 1];
@@ -660,11 +672,11 @@ void network_forward(CompactNeuralNetwork *net)
         }
     }
 
-    /* Copy output layer to output buffer; in rate mode the probability
-     * becomes a firing frequency f = f_max * sigmoid(state). */
+    /* Copy the last COMPUTED layer to the output buffer; in rate mode the
+     * probability becomes a firing frequency f = f_max * sigmoid(state). */
     if (net->output_buffer) {
-        size_t out_offset = net->layer_offsets[net->topology.layer_count - 1];
-        size_t n_out = net_output_size(net);
+        size_t out_offset = net->layer_offsets[net_slice_last(net)];
+        size_t n_out = net_slice_out_size(net);
         if (net->rate_mode) {
             for (size_t i = 0; i < n_out; i++)
                 net->output_buffer[i] =
@@ -793,8 +805,11 @@ bool parse_input_string(CompactNeuralNetwork *net,
     const char *ptr = input_str;
     size_t idx = 0;
     /* Phase 4: sparse models can declare a huge input layer; a 256 KB
-     * stack array would overflow, so allocate the exact input size. */
-    size_t in_size = net_input_size(net);
+     * stack array would overflow, so allocate the exact input size.
+     * Phase E3: with a slice A:B active the expected width is the size
+     * of layer A-1 (validated against the buffer capacity by the
+     * `slice` command itself). */
+    size_t in_size = net_slice_in_size(net);
     float *values = malloc(in_size * sizeof(float));
     if (!values) { errno = ENOMEM; return false; }
 
@@ -1233,6 +1248,8 @@ static bool network_load_v3(CompactNeuralNetwork *net, FILE *fp,
     net->biases            = bs;
     net->input_buffer      = inb;
     net->output_buffer     = outb;
+    net->slice_first        = 0;
+    net->slice_last         = 0;
     net->initialized        = true;
     net->needs_reset        = false;
     net->forward_pass_count = 0;
@@ -1577,6 +1594,8 @@ bool network_load(CompactNeuralNetwork *net, const char *filename)
     net->rec_dst           = rec_dst;
     net->total_rec_weights = total_rec;
 
+    net->slice_first        = 0;
+    net->slice_last         = 0;
     net->initialized        = true;
     net->needs_reset        = false;
     net->forward_pass_count = 0;
