@@ -52,6 +52,12 @@ open(os.path.join(d, 'seed4.nn'), 'wb').write(
 # sparse v3 magic+version only (deep parse of the v3 header)
 open(os.path.join(d, 'seed3.nn'), 'wb').write(
     struct.pack('<IH', 0x4E455552, 3) + b'\x10' * 64)
+# v5: v4 payload with a valid TRN5 training trailer appended
+_v4 = open(os.path.join(d, 'seed4.nn'), 'rb').read()
+open(os.path.join(d, 'seed5.nn'), 'wb').write(
+    struct.pack('<IH', 0x4E455552, 5) + _v4[6:]
+    + struct.pack('<IHH', 0x35524E54, 1, 0)
+    + struct.pack('<dQdqII', 0.05, 200, 0.001234, 1767225600, 0, 0))
 # command seeds
 open(os.path.join(d, 'seed.cmd'), 'w').write(
     "topology 4,6,5,3\ninput 0.1,0.2,0.3,0.4\nslice 1:2\nslice full\n"
@@ -109,10 +115,11 @@ PYEOF
 run_driver "$NN" "$TMPD/seed.nn" nn
 run_driver "$NN" "$TMPD/seed4.nn" nn4
 run_driver "$NN" "$TMPD/seed3.nn" nn3
+run_driver "$NN" "$TMPD/seed5.nn" nn5
 run_driver "$CMD" "$TMPD/seed.cmd" cmd
 
 if [ "$FAIL" = 0 ]; then
-    echo "fuzz: OK ($ITERS mutations x 4 drivers, 0 crash)"
+    echo "fuzz: OK ($ITERS mutations x 5 drivers, 0 crash)"
     exit 0
 fi
 exit 1

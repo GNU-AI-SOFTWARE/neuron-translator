@@ -56,6 +56,24 @@
  * logical weights while only the non-zero entries are materialized.
  * Version 2 files remain loadable; version 1 files are rejected. */
 #define NET_FILE_VERSION_SPARSE 3u
+/* Version 5 (phase C2): v4 payload + a fixed training-metadata trailer
+ * (learning rate, epochs, final loss, timestamp).  The weight layout is
+ * unchanged; v2/v3/v4 files remain loadable, v1 is rejected. */
+#define NET_FILE_VERSION_TRAINED 5u
+#define NET_TRAIN_MAGIC 0x35524E54u   /* 'T' 'R' 'N' '5' */
+#define NET_TRAIN_VERSION 1u
+
+/** Fixed-size trailer appended to a v5 file after the v4 extra block. */
+typedef struct NetTrainTrailer {
+    uint32_t magic;          /* NET_TRAIN_MAGIC */
+    uint16_t version;        /* NET_TRAIN_VERSION */
+    uint16_t reserved;
+    double   learning_rate;
+    uint64_t epochs;
+    double   final_loss;
+    int64_t  trained_at;     /* unix seconds */
+    uint32_t reserved2[2];
+} NetTrainTrailer;           /* 48 bytes */
 
 /* --- Safe upper limits (protection against fuzzed/malicious files) ---
  * A model file is untrusted input: these ceilings bound how much memory
@@ -198,6 +216,14 @@ typedef struct CompactNeuralNetwork {
     int rec_dst;                    /**< Destination layer index */
     size_t total_rec_weights;       /**< rec layer size products */
     float *rec_weights;             /**< Dense recurrent weights */
+
+    /* Phase C2 (format v5): training metadata, set by `traininfo` or
+     * read from a v5 trailer; saved back only when has_train_info. */
+    bool     has_train_info;
+    double   train_lr;
+    uint64_t train_epochs;
+    double   train_loss;
+    int64_t  train_at;
     /* Sharding (phase E3): active compute range [slice_first, slice_last]
      * (1-based layer indices).  0 means "unset" = the full range
      * 1..layer_count-1.  With a slice active, the input width is the size

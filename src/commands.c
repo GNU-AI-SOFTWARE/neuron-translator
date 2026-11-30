@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <time.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -117,6 +118,38 @@ int network_command(CompactNeuralNetwork *net, const char *data, size_t length)
             if (net->energy)
                 for (size_t i = 0; i < net->total_neurons; i++)
                     net->energy[i] = (float)v;
+            error = 0;
+            goto done;
+        }
+        /* Phase C2 (format v5): training metadata, saved as the v5
+         * trailer: traininfo <lr> <epochs> <loss> */
+        if (!strcmp(p, "traininfo")) {
+            char *q = argument;
+            char *end;
+            double lr = strtod(q, &end);
+            if (end == q || !net->initialized || !(lr >= 0.0) || lr > 1e6) {
+                error = EINVAL;
+                goto done;
+            }
+            q = end;
+            while (*q == ' ') q++;
+            long long epochs = strtoll(q, &end, 10);
+            if (end == q || epochs < 0 || epochs > 1000000000LL) {
+                error = EINVAL;
+                goto done;
+            }
+            q = end;
+            while (*q == ' ') q++;
+            double loss = strtod(q, &end);
+            if (end == q || !(loss >= 0.0) || loss > 1e12) {
+                error = EINVAL;
+                goto done;
+            }
+            net->has_train_info = true;
+            net->train_lr = lr;
+            net->train_epochs = (uint64_t)epochs;
+            net->train_loss = loss;
+            net->train_at = (int64_t)time(NULL);
             error = 0;
             goto done;
         }
@@ -318,6 +351,11 @@ int network_status(const CompactNeuralNetwork *net, char **text, size_t *length)
         (double)net->topology.reset_potential);
     for (size_t i = 0; i < net_slice_out_size(net); i++)
         ADD("  [%zu]: %.6f\n", i, (double)net->output_buffer[i]);
+    if (net->has_train_info)
+        ADD("\nTrained (v5): lr=%.6g, epochs=%llu, final loss=%.6g, "
+            "at=%lld\n",
+            net->train_lr, (unsigned long long)net->train_epochs,
+            net->train_loss, (long long)net->train_at);
     ADD("\nDynamics (v4): tau=%.1f ms, dt=%.1f ms, mode=%s%s, "
         "last input=%lld.%09lld, energy=%.0f%s\n",
         net->tau, net->dt, net->rate_mode ? "rate" : "prob",

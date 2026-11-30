@@ -41,6 +41,83 @@ static void check (const char *name, int ok)
 
 int main (void)
 {
+    /* --- v5: training metadata round-trip (phase C2) ----------- */
+    {
+        uint16_t layers[MAX_LAYERS] = {4, 6, 3};
+        CompactNeuralNetwork t = {0}, u = {0};
+
+        if (network_init (&t, 3, layers) != 0)
+            {
+                perror ("network_init v5");
+                return 2;
+            }
+        check ("v5: no train info by default", !t.has_train_info);
+        t.has_train_info = true;
+        t.train_lr = 0.05;
+        t.train_epochs = 200;
+        t.train_loss = 0.001234;
+        t.train_at = 1767225600;
+        check ("save v5", network_save (&t, "test-model-v5.nn"));
+        /* the file header must say version 5 */
+        {
+            FILE *f = fopen ("test-model-v5.nn", "rb");
+            unsigned char hdr[6] = {0};
+
+            if (f != NULL)
+                {
+                    if (fread (hdr, 1, 6, f) == 6)
+                        check ("v5: header version is 5",
+                               hdr[4] == 5 && hdr[5] == 0);
+                    else
+                        check ("v5: header version is 5", 0);
+                    fclose (f);
+                }
+            else
+                check ("v5: header version is 5", 0);
+        }
+        if (network_init (&u, 3, layers) != 0)
+            {
+                perror ("network_init v5 load");
+                return 2;
+            }
+        check ("load v5", network_load (&u, "test-model-v5.nn"));
+        check ("v5: train info survives the round-trip",
+               u.has_train_info && u.train_lr == 0.05
+               && u.train_epochs == 200
+               && fabs (u.train_loss - 0.001234) < 1e-12
+               && u.train_at == 1767225600);
+        /* v4 files (no trailer) still load and carry no train info */
+        check ("save v4 (no traininfo)", (t.has_train_info = false,
+                                          network_save (&t, "test-model-v4.nn")));
+        {
+            CompactNeuralNetwork v = {0};
+
+            network_init (&v, 3, layers);
+            check ("load v4", network_load (&v, "test-model-v4.nn"));
+            check ("v4: no train info", !v.has_train_info);
+        }
+        /* a v5 trailer with a bad magic must be rejected */
+        {
+            FILE *f = fopen ("test-model-v5.nn", "r+b");
+
+            if (f != NULL)
+                {
+                    fseek (f, -48, SEEK_END);
+                    fputc ('X', f);
+                    fclose (f);
+                    CompactNeuralNetwork w = {0};
+
+                    network_init (&w, 3, layers);
+                    errno = 0;
+                    check ("v5: bad trailer magic rejected",
+                           !network_load (&w, "test-model-v5.nn")
+                           && errno == EINVAL);
+                }
+        }
+        unlink ("test-model-v5.nn");
+        unlink ("test-model-v4.nn");
+    }
+
     /* --- Two fresh networks must be seeded identically -------- */
     uint16_t layers[MAX_LAYERS] = DEFAULT_LAYER_SIZES;
     CompactNeuralNetwork a = {0}, b = {0};

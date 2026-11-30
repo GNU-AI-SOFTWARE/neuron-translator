@@ -9,7 +9,9 @@ AM_CPPFLAGS = -I$(top_srcdir)/include
 AM_CFLAGS = $(C23_CFLAGS) -D_GNU_SOURCE -D_POSIX_C_SOURCE=200809L \
             -Wall -Wextra
 
-TESTS = test_cli.sh fuzz.sh $(check_PROGRAMS)
+# fuzz_nn/fuzz_cmd are fuzz.sh drivers (they need a file argument),
+# not standalone tests — keep them in check_PROGRAMS but out of TESTS
+TESTS = test_cli.sh fuzz.sh test_model test_regressions test_slice test_llm
 
 EXTRA_DIST = test_cli.sh fuzz.sh
 

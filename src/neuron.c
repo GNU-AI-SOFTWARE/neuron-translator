@@ -880,7 +880,8 @@ static bool network_save_fd(const CompactNeuralNetwork *net, int fd)
     /* --- File header: magic number and format version --- */
     uint32_t magic   = NET_FILE_MAGIC;
     uint16_t version = net->sparse ? NET_FILE_VERSION_SPARSE
-                                   : NET_FILE_VERSION_BIO;
+                       : net->has_train_info ? NET_FILE_VERSION_TRAINED
+                                             : NET_FILE_VERSION_BIO;
     if (fwrite(&magic,   sizeof(magic),   1, fp) != 1) { fclose(fp); return false; }
     if (fwrite(&version, sizeof(version), 1, fp) != 1) { fclose(fp); return false; }
 
@@ -998,6 +999,19 @@ static bool network_save_fd(const CompactNeuralNetwork *net, int fd)
         fwrite(net->rec_weights, sizeof(float), net->total_rec_weights, fp)
             != net->total_rec_weights) {
         fclose(fp); return false;
+    }
+
+    /* v5 trailer: training metadata (only for dense trained models) */
+    if (version == NET_FILE_VERSION_TRAINED) {
+        NetTrainTrailer tr = {0};
+
+        tr.magic = NET_TRAIN_MAGIC;
+        tr.version = NET_TRAIN_VERSION;
+        tr.learning_rate = net->train_lr;
+        tr.epochs = net->train_epochs;
+        tr.final_loss = net->train_loss;
+        tr.trained_at = net->train_at;
+        if (fwrite(&tr, sizeof tr, 1, fp) != 1) { fclose(fp); return false; }
     }
 
     if (fflush(fp) != 0 || fsync(fileno(fp)) != 0) {
@@ -1311,7 +1325,8 @@ bool network_load(CompactNeuralNetwork *net, const char *filename)
      * (which assumes ownership of FP on both paths). */
     if (version == NET_FILE_VERSION_SPARSE)
         return network_load_v3(net, fp, &file_stat);
-    if (version != NET_FILE_VERSION && version != NET_FILE_VERSION_BIO) {
+    if (version != NET_FILE_VERSION && version != NET_FILE_VERSION_BIO
+        && version != NET_FILE_VERSION_TRAINED) {
         errno = EINVAL;
         goto fail;
     }
@@ -1438,7 +1453,7 @@ bool network_load(CompactNeuralNetwork *net, const char *filename)
     off_t position = ftello(fp);
     size_t payload = (total_neurons + total_weights + total_biases) * elem;
     size_t extra = 0;
-    if (version == NET_FILE_VERSION_BIO) {
+    if (version == NET_FILE_VERSION_BIO || version == NET_FILE_VERSION_TRAINED) {
         extra = 2 * total_neurons * elem          /* state + energy */
               + 4 * sizeof(double)                 /* tau, dt, energy_budget, f_max */
               + 2 * sizeof(int64_t)                /* last input timestamp */
@@ -1446,6 +1461,8 @@ bool network_load(CompactNeuralNetwork *net, const char *filename)
               + sizeof(bool) + sizeof(int32_t) * 2 + sizeof(size_t);
         /* rec_weights length is only known after reading the header of
          * the extra block; checked again right after reading it. */
+        if (version == NET_FILE_VERSION_TRAINED)
+            extra += sizeof(NetTrainTrailer);
     }
     if (position < 0 || file_stat.st_size < position ||
         (uintmax_t)(file_stat.st_size - position) < payload + extra) {
@@ -1496,7 +1513,7 @@ bool network_load(CompactNeuralNetwork *net, const char *filename)
 
     for (int i = 0; i < MAX_LAYERS; i++)
         modulation[i] = 1.0f;
-    if (version == NET_FILE_VERSION_BIO) {
+    if (version == NET_FILE_VERSION_BIO || version == NET_FILE_VERSION_TRAINED) {
         if (fread(st, elem, total_neurons, fp) != total_neurons ||
             fread(eny, elem, total_neurons, fp) != total_neurons ||
             fread(&tau, sizeof(double), 1, fp) != 1 ||
@@ -1535,14 +1552,38 @@ bool network_load(CompactNeuralNetwork *net, const char *filename)
                     free(rec_w); errno = EINVAL; goto fail_block;
                 }
         }
-        /* exact length: no trailing bytes after the v4 block */
+        /* v5: training trailer right after the v4 block, then EOF */
+        if (version == NET_FILE_VERSION_TRAINED) {
+            NetTrainTrailer tr;
+
+            if (fread(&tr, sizeof tr, 1, fp) != 1 ||
+                tr.magic != NET_TRAIN_MAGIC ||
+                tr.version != NET_TRAIN_VERSION ||
+                !isfinite(tr.learning_rate) || tr.learning_rate < 0.0 ||
+                !isfinite(tr.final_loss) || tr.final_loss < 0.0) {
+                free(rec_w);
+                errno = EINVAL;
+                goto fail_block;
+            }
+            net->has_train_info = true;
+            net->train_lr = tr.learning_rate;
+            net->train_epochs = tr.epochs;
+            net->train_loss = tr.final_loss;
+            net->train_at = tr.trained_at;
+        }
+        /* exact length: no trailing bytes after the v4 block (+trailer) */
         if (fgetc(fp) != EOF) {
             free(rec_w);
             errno = EINVAL;
             goto fail_block;
         }
     } else {
-        /* v2 file: default dynamics, state at rest potential */
+        /* v2 file: default dynamics, no training metadata */
+        net->has_train_info = false;
+        net->train_lr = 0.0;
+        net->train_epochs = 0;
+        net->train_loss = 0.0;
+        net->train_at = 0;
         for (size_t i = 0; i < total_neurons; i++) {
             st[i] = 0.0f;
             eny[i] = 0.0f;

@@ -29,6 +29,18 @@ cores; they do not validate Mach RPC integration.
 - **Contiguous memory layout**: All data in single block
 - **Low overhead**: Designed for thousands of neurons
 
+### Training metadata (format v5, phase C2)
+
+A v5 file is a v4 payload plus a fixed 48-byte `TRN5` trailer
+(learning rate, epochs, final loss, unix timestamp).  The weight
+layout is unchanged; v2/v3/v4 files remain loadable and v1 is
+rejected.  Set the metadata with `traininfo 0.05 200 0.001234`, then
+`save model.nn` writes v5 and `load model.nn` restores it (the node
+state shows `Trained (v5): ...`).  The external trainer
+(`inference-translator/scripts/train-from-db.py`) emits v5 directly
+and can archive the model into the `/db` `models` table with
+`--archive`.
+
 ### Biological correspondences (format v4, brain-inspired dynamics)
 
 | Biology | Implementation | Command |
