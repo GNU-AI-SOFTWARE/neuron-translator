@@ -129,9 +129,11 @@ static int network_allocate(CompactNeuralNetwork *net,
         return -1;
     }
     
-    /* Validate each layer size */
+    /* Validate each layer size: layer_sizes[] is uint16_t, so the
+     * 16-bit ceiling MAX_NEURONS_PER_LAYER (65535) is inherent — only
+     * the zero check can actually fire here. */
     for (uint8_t i = 0; i < layer_count; i++) {
-        if (layer_sizes[i] == 0 || layer_sizes[i] > MAX_NEURONS_PER_LAYER) {
+        if (layer_sizes[i] == 0) {
             errno = EINVAL;
             return -1;
         }
@@ -1326,7 +1328,7 @@ bool network_load(CompactNeuralNetwork *net, const char *filename)
     size_t total_neurons = 0;
     for (uint8_t i = 0; i < topo.layer_count; i++) {
         uint16_t s = topo.layer_sizes[i];
-        if (s == 0 || s > MAX_NEURONS_PER_LAYER) {
+        if (s == 0) {   /* >65535 is impossible for uint16_t */
             errno = EINVAL;
             goto fail;
         }

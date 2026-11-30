@@ -62,7 +62,7 @@ PYEOF
 # --- mutation loop ------------------------------------------------------
 FAIL=0
 run_driver() { # run_driver <driver> <seed> <tag>
-    python3 - "$TMPD" "$ITERS" "$2" "$1" <<'PYEOF'
+    python3 - "$TMPD" "$ITERS" "$2" "$(pwd)/$1" <<'PYEOF'
 import os, random, subprocess, sys
 d, iters, seed, driver = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
 base = open(seed, 'rb').read()
@@ -81,7 +81,7 @@ for i in range(iters):
             b[pos:pos] = bytes(random.randrange(256) for _ in range(random.randint(1, 16)))
     p = os.path.join(d, 'mut.bin')
     open(p, 'wb').write(bytes(b))
-    r = subprocess.run([driver, p], capture_output=True, timeout=20)
+    r = subprocess.run([driver, p], capture_output=True, timeout=20, cwd=d)
     if r.returncode < 0 or r.returncode >= 128:
         open(os.path.join(d, 'crash-%d.bin' % i), 'wb').write(bytes(b))
         print('CRASH rc=%d on iteration %d (saved crash-%d.bin)' % (r.returncode, i, i))
