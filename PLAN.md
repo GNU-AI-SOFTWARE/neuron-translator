@@ -174,6 +174,15 @@ optimisé, statut lisible, entrées/sorties par `write`/`read`.
 fichiers v1, tests de persistance (fichier tronqué, magie
 corrompue, octets traînants).
 
+### Phase 5 — Modèles sparsiques 10^12 paramètres, format `.nn` v3 (livrée)
+
+Tailles de couche 32 bits, matrice de poids logique : seules les
+`nnz` entrées non nulles sont matérialisées. `topology-sparse
+1000,1000000,1000000` déclare 1 001 000 000 000 paramètres (~10^12)
+pour ~19 Mo de RAM. `save`/`load` v3, `load` v2 toujours accepté,
+v1 rejeté. Tests : init/forward/save/load v3 + refus des plafonds
+(`make check` 3/3 hôte et VM Hurd).
+
 ### Phase 3 — Durcissement, tests, v1.0 (terminée)
 
 Harnais maison minimal (macros `CHECK`, compteurs, zéro framework
@@ -215,6 +224,7 @@ joue côté système (voir le `WIP.md` de
 | 2 | `save`/`load`/`reset`, format v2, tests de persistance | 1 | terminée |
 | 3 | Durcissement, harnais de tests, v1.0, CI Hurd | 1, 2 | terminée |
 | 4 | Réponses textuelles ancrées, `.nn` appris depuis `/db` | 3 + data-base 3 | en cours |
+| 5 | Modèles sparsiques 10^12 paramètres, `.nn` v3 | 3 | livrée |
 
 Ce translator est la brique la plus basse de la pile : tout ce qui
 est au-dessus (orchestrateur, agrégation, votes) suppose que ce

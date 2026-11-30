@@ -19,9 +19,11 @@
  */
 
 #include <errno.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "neuron.h"
 
@@ -131,6 +133,73 @@ int main (void)
     network_free (&a);
     network_free (&b);
     remove (path);
+
+    /* --- Phase 4: sparse trillion-parameter model (.nn v3) ----- */
+    /* 1000000,1000000,1000 declares exactly 10^12 logical weights
+     * (1000 milliards de paramètres) with only nnz materialized. */
+    {
+        uint32_t big[MAX_LAYERS] = { 1000000u, 1000000u, 1000u };
+        CompactNeuralNetwork s = {0};
+        int rc = network_init_sparse (&s, 3, big, 4096);
+        check ("sparse init 1000000,1000000,1000", rc == 0);
+        if (rc == 0)
+            {
+                check ("10^12 logical weights",
+                       s.total_weights ==
+                       (size_t)1000000u * 1000000u + 1000u * 1000000u);
+                check ("sparse flag set", s.sparse);
+                check ("nnz materialized", s.nnz == 4096);
+                check ("dense weights not allocated", s.weights == NULL);
+
+                /* Forward pass with a small input vector: the input
+                 * layer is 10^6 wide, so pad with zeros. */
+                float *in = calloc (1000000u, sizeof (float));
+                if (in != NULL)
+                    {
+                        in[0] = 0.5f;
+                        in[1] = -0.25f;
+                        memcpy (s.input_buffer, in, 1000000u * sizeof (float));
+                        free (in);
+                        network_forward (&s);
+                        int finite = 1;
+                        for (size_t i = 0; i < net_output_size (&s); i++)
+                            if (!isfinite (s.output_buffer[i]))
+                                finite = 0;
+                        check ("sparse forward output finite", finite);
+                        check ("sparse forward ran",
+                               s.forward_pass_count == 1);
+                    }
+
+                /* save / load round-trip of the v3 format */
+                char spath[] = "/tmp/neuron-sparse-test-XXXXXX";
+                int sfd = mkstemp (spath);
+                if (sfd >= 0)
+                    {
+                        close (sfd);
+                        remove (spath);
+                        check ("save v3 sparse", network_save (&s, spath));
+                        CompactNeuralNetwork t = {0};
+                        check ("load v3 sparse", network_load (&t, spath));
+                        check ("v3 logical weights preserved",
+                               t.total_weights == s.total_weights);
+                        check ("v3 nnz preserved", t.nnz == s.nnz);
+                        check ("v3 sparse entries preserved",
+                               t.nnz == 0 ||
+                               memcmp (t.sparse_weights, s.sparse_weights,
+                                       t.nnz * sizeof (SparseWeight)) == 0);
+                        network_free (&t);
+                        remove (spath);
+                    }
+                network_free (&s);
+            }
+
+        /* A layer beyond the 32-bit ceiling (10^6) must be refused. */
+        uint32_t huge[MAX_LAYERS] = { 1000001u, 1000u, 10u };
+        CompactNeuralNetwork h = {0};
+        errno = 0;
+        check ("layer > 10^6 refused (EINVAL)",
+               network_init_sparse (&h, 3, huge, 0) != 0 && errno == EINVAL);
+    }
 
     printf ("%s\n", failures ? "SUITE FAIL" : "SUITE OK");
     return failures;
