@@ -57,6 +57,18 @@ open(os.path.join(d, 'seed.cmd'), 'w').write(
     "topology 4,6,5,3\ninput 0.1,0.2,0.3,0.4\nslice 1:2\nslice full\n"
     "tau 20\ndt 1\nmod 1.0,1.2\nenergy 100\nmode rate\nfmax 50\nreset\n"
     "topology 1000000,1000000,1000 5\ntopology 2,4,1 rec 2:1\nsave /tmp/x.nn\n")
+# hostile command seeds: huge lines, quotes, shell metachars, NULs,
+# negative/huge numbers, unterminated tokens
+open(os.path.join(d, 'seed.cmd'), 'a').write(
+    "input " + ",".join(["1e999"] * 500) + "\n"
+    "topology " + "9," * 100 + "1\n"
+    "save /tmp/x; touch /tmp/gnuai-pwned\n"
+    "load \"/tmp/\\\"quoted\"\n"
+    "input -0.0,NaN,inf\n"
+    "slice 999999999999999999999:1\n"
+    "tau -1\nenergy -100\nmod " + ",".join(["1e30"] * 70) + "\n"
+    "input " + "A" * 70000 + "\n"
+    "\x00\x01\xff\n")
 PYEOF
 
 # --- mutation loop ------------------------------------------------------
