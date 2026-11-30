@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "commands.h"
+#include "llm-cmd.h"
 #include <ctype.h>
 #include <errno.h>
 #include <stdarg.h>
@@ -25,6 +26,17 @@ int network_command(CompactNeuralNetwork *net, const char *data, size_t length)
     while (*p == ' ' || *p == '\t') p++;
     int error = EINVAL;
     if (!*p || strchr(p, '\n') || strchr(p, '\r')) goto done;
+
+    /* Generative LLM commands are routed to the llm core; they are
+     * orthogonal to the sigmoid network commands below. */
+    if (!strncmp(p, "gen ", 4) || !strncmp(p, "train ", 6)
+        || !strncmp(p, "llm ", 4)) {
+        char *note = NULL;
+        size_t note_len = 0;
+        error = llm_node_command(p, &note, &note_len);
+        free(note);
+        goto done;
+    }
 
     if (!strcmp(p, "reset")) {
         if (!net->initialized) goto done;
@@ -313,16 +325,21 @@ int network_status(const CompactNeuralNetwork *net, char **text, size_t *length)
         (long long)net->last_input_sec, (long long)net->last_input_nsec,
         net->energy_budget,
         net->rec_src >= 0 ? "" : "");
-    ADD("\nStatistics:\n  Forward Passes: %zu\n  Neuron Activations: %zu\n\n"
-        "Commands (one complete command per write):\n"
+    ADD("\nStatistics:\n  Forward Passes: %zu\n  Neuron Activations: %zu\n",
+        net->forward_pass_count, net->neuron_activations);
+    const char *gen = llm_last_output();
+    if (gen && *gen)
+        ADD("\nLLM generation (last):\n  %s\n", gen);
+    ADD("\nCommands (one complete command per write):\n"
         "  topology 10,20,5 [rec 20:10]\n"
         "  topology-sparse 1000000,1000000,1000 [nnz]\n"
         "  input v1,...,v%u\n"
         "  tau 20.0 | dt 1.0 | mod 1.0,1.2,0.8 | energy 100\n"
         "  mode rate|prob | fmax 100\n"
         "  slice A:B | slice full  (shard the forward pass, phase E3)\n"
-        "  reset\n  save /path/model.nn\n  load /path/model.nn\n",
-        net->forward_pass_count, net->neuron_activations,
+        "  reset\n  save /path/model.nn\n  load /path/model.nn\n"
+        "  gen <prompt>\n  train /path/corpus.txt\n"
+        "  llm save /path/model.llm\n  llm load /path/model.llm\n",
         (unsigned)net_input_size(net));
 #undef ADD
     *text = buffer;
