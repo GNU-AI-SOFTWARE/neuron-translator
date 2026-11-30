@@ -243,6 +243,36 @@ layout on 64-bit little-endian is `sizeof == 32` with `layer_count`
 at 0, `layer_sizes` at 2, `input_size` at 18, `output_size` at 20,
 `reset_potential` at 24.)
 
+### The .nn Model Format (v3 — sparse trillion-parameter models, phase 4)
+
+Version 3 keeps the same magic but declares sparse models: layer
+sizes are 32-bit and the weight matrix is *logical* — only the
+non-zero entries are stored. A topology such as
+`1000,1000000,1000000` declares 1 001 000 000 000 (~10^12, "1000
+milliards") parameters while materializing only `nnz` weights, so a
+trillion-parameter model fits in megabytes of RAM. Version 2 files
+remain loadable; version 1 files are still rejected.
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 4 | magic `0x4E455552` |
+| 4 | 2 | format version, `3` (uint16) |
+| 6 | 40 | `NetworkTopologyV3`: `layer_count` (u8), padding (3), `layer_sizes[8]` (uint32 each, ≤ 1 000 000), `input_size` (u32), `output_size` (u32), `reset_potential` (float32), reserved (4) |
+| 46 | 8 | `total_neurons` (size_t; recomputed and checked) |
+| 54 | 8 | `total_weights` (size_t; logical count, may reach 2^44) |
+| 62 | 8 | `total_biases` (size_t) |
+| 70 | 8 | `nnz` (size_t; materialized non-zero weights, ≤ 16M) |
+| .. | 8*layer_count | `layer_offsets` (size_t each) |
+| .. | 8*(layer_count-1) | `weight_offsets` (size_t each) |
+| .. | 8*layer_count | `bias_offsets` (size_t each) |
+| .. | 12*nnz | `sparse_weights` (`uint64` logical index + `float32` value, sorted by index, in range) |
+| .. | 4*total_neurons | `voltages` (float32 each) |
+| .. | 4*total_biases | `biases` (float32 each) |
+
+Declare one with the `topology-sparse 1000,1000000,1000000 [nnz]`
+command (plain `topology` auto-selects the sparse initializer when a
+layer exceeds 65535 or the dense weight cap is exceeded).
+
 Key rules, enforced by `network_load()`:
 
 - the totals, offsets and sizes in the file are **never trusted**:
