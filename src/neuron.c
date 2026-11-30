@@ -827,7 +827,9 @@ bool parse_input_string(CompactNeuralNetwork *net,
         
         if (ptr == endptr || errno == ERANGE || !isfinite(val) ||
             (*endptr && *endptr != ',' && !isspace((unsigned char)*endptr))) {
-            /* Invalid number - fail parsing */
+            /* Invalid number - fail parsing (E6 fuzz found the leak:
+             * this path returned without freeing VALUES). */
+            free(values);
             errno = EINVAL;
             return false;
         }
