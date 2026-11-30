@@ -91,3 +91,7 @@ tests/test_model
 test-model.nn
 
 /tests/test_regressions
+
+# fuzz/test debris (mutated "save <name>" commands run with cwd here)
+*.nn
+*.tmp

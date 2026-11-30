@@ -45,6 +45,17 @@
  * network_forward().  Files written by version 1 are rejected. */
 #define NET_FILE_MAGIC     0x4E455552u   /* 'N' 'E' 'U' 'R' */
 #define NET_FILE_VERSION   2u
+/* Version 4 (brain-inspired dynamics): adds the leaky hidden state[],
+ * tau/dt time constants, the last-input timestamp, per-layer modulation
+ * gains, the per-neuron energy budget, the rate output mode and the
+ * recurrent weights.  Versions 2 and 3 remain loadable. */
+#define NET_FILE_VERSION_BIO 4u
+/* Version 3 (phase 4): sparse trillion-parameter models.  Layer sizes
+ * become 32-bit and the weight matrix is stored as (index, value)
+ * pairs, so a topology such as 1000000,1000000,1000 declares 10^12
+ * logical weights while only the non-zero entries are materialized.
+ * Version 2 files remain loadable; version 1 files are rejected. */
+#define NET_FILE_VERSION_SPARSE 3u
 
 /* --- Safe upper limits (protection against fuzzed/malicious files) ---
  * A model file is untrusted input: these ceilings bound how much memory
@@ -63,6 +74,14 @@
  *  the NET_MAX_TOTAL_* ceilings above still bound each network. */
 #define MAX_NEURONS_PER_LAYER 65535u
 
+/* Phase 4 (sparse models): 32-bit layer sizes and the logical ceiling.
+ * 10^12 parameters (1000 milliards) fit in 64 bits; the materialized
+ * weight count (nnz) stays bounded by NET_SPARSE_MAX_NNZ. */
+#define MAX_NEURONS_PER_LAYER_WIDE 1000000u   /* 10^6 per layer */
+#define NET_MAX_TOTAL_WEIGHTS_LOGICAL ((size_t)1 << 44)  /* 16 billions milliards */
+#define NET_SPARSE_DEFAULT_NNZ (1u << 20)     /* 1M materialized weights */
+#define NET_SPARSE_MAX_NNZ     (16u * 1024u * 1024u) /* 16M entries max */
+
 /** SIMD alignment for memory allocation */
 #define SIMD_ALIGNMENT 16
 
@@ -77,6 +96,11 @@
 /** Default network topology: input=10, hidden=20, output=5 */
 #define DEFAULT_LAYER_SIZES {10, 20, 5}
 #define DEFAULT_LAYER_COUNT 3
+
+/* --- Brain-inspired dynamics (format v4, all optional at runtime) --- */
+#define DEFAULT_TAU  20.0    /* membrane time constant, ms */
+#define DEFAULT_DT   1.0     /* integration step, ms */
+#define DEFAULT_F_MAX 100.0  /* rate mode: max firing frequency, Hz */
 
 
 /*****************************************************************************
@@ -101,6 +125,24 @@ typedef struct NetworkTopology {
     uint8_t padding[3];              /**< Keep the struct 4-byte aligned
                                          and the layout explicit */
 } NetworkTopology;
+
+/** One materialized non-zero weight of a sparse (v3) model: LOGICAL
+ * index into the dense weight matrix, then the value. */
+typedef struct SparseWeight {
+    uint64_t index;                 /**< row-major index in [0, total_weights) */
+    float    value;
+} SparseWeight;
+
+/** Topology as serialized in .nn v3 files: 32-bit layer sizes. */
+typedef struct NetworkTopologyV3 {
+    uint8_t  layer_count;
+    uint8_t  padding[3];
+    uint32_t layer_sizes[MAX_LAYERS];
+    uint32_t input_size;
+    uint32_t output_size;
+    float    reset_potential;
+    uint8_t  reserved[4];
+} NetworkTopologyV3;
 
 /** Compact neural network with contiguous memory allocation */
 typedef struct CompactNeuralNetwork {
@@ -127,7 +169,79 @@ typedef struct CompactNeuralNetwork {
     bool needs_reset;               /**< Reset required flag */
     size_t forward_pass_count;      /**< Number of forward passes */
     size_t neuron_activations;       /**< Total neuron activations */
+
+    /* Phase 4: sparse trillion-parameter models (.nn v3).  When SPARSE
+     * is set, wide_sizes[] holds the true 32-bit layer sizes and the
+     * weight matrix is logical: only sparse_weights[0..nnz) exist. */
+    bool sparse;                    /**< Sparse (v3) model flag */
+    uint32_t wide_sizes[MAX_LAYERS];/**< Layer sizes when sparse */
+    size_t nnz;                     /**< Materialized non-zero weights */
+    SparseWeight *sparse_weights;   /**< nnz entries, sorted by index */
+
+    /* Brain-inspired dynamics (format v4).  All default to the plain
+     * feedforward behavior until the matching command enables them. */
+    float *state;                   /**< Leaky hidden state, one per neuron */
+    float *prev_state;              /**< Previous-step state (recurrence delay) */
+    double tau;                     /**< Membrane time constant (ms) */
+    double dt;                      /**< Integration step (ms) */
+    int64_t last_input_sec;         /**< Timestamp of the last input */
+    int64_t last_input_nsec;
+    float modulation[MAX_LAYERS];   /**< Per-layer gain (neuromodulation) */
+    double energy_budget;           /**< Energy budget per neuron (0=off) */
+    float *energy;                  /**< Remaining energy per neuron */
+    bool rate_mode;                 /**< Output = firing rate instead of prob */
+    double f_max;                   /**< Max firing rate (Hz) in rate mode */
+    /* Recurrent (top-down) connections: rec from layer REC_DST to
+     * layer REC_SRC, applied to the previous step's state, one-step
+     * delayed so a single sweep stays computable. */
+    int rec_src;                    /**< Source layer index, -1 = none */
+    int rec_dst;                    /**< Destination layer index */
+    size_t total_rec_weights;       /**< rec layer size products */
+    float *rec_weights;             /**< Dense recurrent weights */
+    /* Sharding (phase E3): active compute range [slice_first, slice_last]
+     * (1-based layer indices).  0 means "unset" = the full range
+     * 1..layer_count-1.  With a slice active, the input width is the size
+     * of layer slice_first-1 and the output is layer slice_last, so one
+     * model can be chained across several /llm nodes. */
+    uint8_t slice_first;            /**< First computed layer, 0 = 1 */
+    uint8_t slice_last;             /**< Last computed layer, 0 = last */
 } CompactNeuralNetwork;
+
+/* Layer-size / input / output accessors that work for both dense (v2)
+ * and sparse (v3) networks. */
+static inline uint32_t net_layer_size(const CompactNeuralNetwork *net,
+                                      uint8_t i)
+{
+    return net->sparse ? net->wide_sizes[i] : net->topology.layer_sizes[i];
+}
+static inline uint32_t net_input_size(const CompactNeuralNetwork *net)
+{
+    return net->sparse ? net->wide_sizes[0] : net->topology.input_size;
+}
+static inline uint32_t net_output_size(const CompactNeuralNetwork *net)
+{
+    return net->sparse ? net->wide_sizes[net->topology.layer_count - 1]
+                       : net->topology.output_size;
+}
+
+/* Sharding (phase E3): active compute range and its I/O widths. */
+static inline uint8_t net_slice_first(const CompactNeuralNetwork *net)
+{
+    return net->slice_first ? net->slice_first : 1;
+}
+static inline uint8_t net_slice_last(const CompactNeuralNetwork *net)
+{
+    return net->slice_last ? net->slice_last
+                           : (uint8_t)(net->topology.layer_count - 1);
+}
+static inline uint32_t net_slice_in_size(const CompactNeuralNetwork *net)
+{
+    return net_layer_size(net, (uint8_t)(net_slice_first(net) - 1));
+}
+static inline uint32_t net_slice_out_size(const CompactNeuralNetwork *net)
+{
+    return net_layer_size(net, net_slice_last(net));
+}
 
 
 /*****************************************************************************
@@ -149,6 +263,36 @@ typedef struct CompactNeuralNetwork {
 int network_init(CompactNeuralNetwork *net,
                 uint8_t layer_count,
                 const uint16_t *layer_sizes);
+
+/**
+ * @brief Initialize a SPARSE network with 32-bit layer sizes (phase 4).
+ * The logical weight count may reach 10^12 and beyond; only NNZ
+ * non-zero weights are materialized (deterministic pseudo-random
+ * indices and values, sorted by index).  Dense-only state (voltages,
+ * biases, buffers) is still allocated contiguously.
+ * @param net         Pointer to network structure
+ * @param layer_count Number of layers (2-8)
+ * @param layer_sizes Array of neuron counts per layer (uint32, may
+ *                    exceed MAX_NEURONS_PER_LAYER up to
+ *                    MAX_NEURONS_PER_LAYER_WIDE)
+ * @param nnz         Number of non-zero weights to materialize
+ *                    (0 selects NET_SPARSE_DEFAULT_NNZ)
+ * @return            0 on success, -1 on error (errno set)
+ */
+int network_init_sparse(CompactNeuralNetwork *net,
+                        uint8_t layer_count,
+                        const uint32_t *layer_sizes,
+                        size_t nnz);
+
+/**
+ * @brief Parse a topology string into 32-bit layer sizes (phase 4).
+ * Accepts values up to MAX_NEURONS_PER_LAYER_WIDE, unlike
+ * parse_config_string which is bounded to MAX_NEURONS_PER_LAYER.
+ * @return Number of layers parsed, or -1 on error
+ */
+int parse_config_string_wide(const char *config_str,
+                             uint32_t *layer_sizes,
+                             int max_layers);
 
 /**
  * @brief Free all network resources

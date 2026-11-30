@@ -58,6 +58,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <time.h>
 #include <errno.h>
 #include <ctype.h>
 #include <unistd.h>
@@ -128,9 +129,11 @@ static int network_allocate(CompactNeuralNetwork *net,
         return -1;
     }
     
-    /* Validate each layer size */
+    /* Validate each layer size: layer_sizes[] is uint16_t, so the
+     * 16-bit ceiling MAX_NEURONS_PER_LAYER (65535) is inherent — only
+     * the zero check can actually fire here. */
     for (uint8_t i = 0; i < layer_count; i++) {
-        if (layer_sizes[i] == 0 || layer_sizes[i] > MAX_NEURONS_PER_LAYER) {
+        if (layer_sizes[i] == 0) {
             errno = EINVAL;
             return -1;
         }
@@ -190,14 +193,24 @@ static int network_allocate(CompactNeuralNetwork *net,
         net->bias_offsets[i] = net->bias_offsets[i - 1] + layer_sizes[i];
     }
     
-    /* Calculate memory requirements */
+    /* Calculate memory requirements.  Layout (v4):
+     * [voltages][state][energy][weights][biases][input][output][rec] */
     size_t voltages_size = net->total_neurons * sizeof(float);
+    size_t state_size    = net->total_neurons * sizeof(float);
+    size_t prev_state_size = net->total_neurons * sizeof(float);
+    size_t energy_size   = net->total_neurons * sizeof(float);
     size_t weights_size = net->total_weights * sizeof(float);
     size_t biases_size = net->total_biases * sizeof(float);
-    size_t input_size = layer_sizes[0] * sizeof(float);
+    /* Phase E3 (sharding): the input buffer must hold the widest layer,
+     * because a slice A:B with A > 1 takes its input from layer A-1. */
+    size_t max_layer = layer_sizes[0];
+    for (uint8_t i = 1; i < layer_count; i++)
+        if (layer_sizes[i] > max_layer) max_layer = layer_sizes[i];
+    size_t input_size = max_layer * sizeof(float);
     size_t output_size = layer_sizes[layer_count - 1] * sizeof(float);
     
-    net->memory_block_size = voltages_size + weights_size + biases_size +
+    net->memory_block_size = voltages_size + state_size + prev_state_size +
+                             energy_size + weights_size + biases_size +
                              input_size + output_size;
     
     /* Allocate contiguous memory block */
@@ -211,6 +224,12 @@ static int network_allocate(CompactNeuralNetwork *net,
     char *ptr = net->memory_block;
     net->voltages = (float *)ptr;
     ptr += voltages_size;
+    net->state = (float *)ptr;
+    ptr += state_size;
+    net->prev_state = (float *)ptr;
+    ptr += prev_state_size;
+    net->energy = (float *)ptr;
+    ptr += energy_size;
     net->weights = (float *)ptr;
     ptr += weights_size;
     net->biases = (float *)ptr;
@@ -218,6 +237,12 @@ static int network_allocate(CompactNeuralNetwork *net,
     net->input_buffer = (float *)ptr;
     ptr += input_size;
     net->output_buffer = (float *)ptr;
+    net->rec_weights = NULL;   /* no recurrence declared yet */
+    net->total_rec_weights = 0;
+    net->rec_src = -1;
+    net->rec_dst = -1;
+    net->slice_first = 0;
+    net->slice_last = 0;
     memset(net->memory_block, 0, net->memory_block_size);
     net->initialized = true;
     return 0;
@@ -252,7 +277,207 @@ int network_init(CompactNeuralNetwork *current, uint8_t layer_count,
         net->biases[i] = 0.0f;
     }
     
+    /* Brain-inspired defaults (v4): leaky state at rest potential,
+     * default time constants, unit modulation, no energy budget,
+     * probability output mode. */
+    net->tau = DEFAULT_TAU;
+    net->dt = DEFAULT_DT;
+    net->last_input_sec = 0;
+    net->last_input_nsec = 0;
+    for (uint8_t i = 0; i < MAX_LAYERS; i++)
+        net->modulation[i] = 1.0f;
+    net->energy_budget = 0.0;      /* 0 = fatigue disabled */
+    net->rate_mode = false;
+    net->f_max = DEFAULT_F_MAX;
+    for (size_t i = 0; i < net->total_neurons; i++)
+        net->state[i] = 0.0f;   /* resting baseline: 1st pass == v2 */
+
     /* Set initialization flag */
+    net->initialized = true;
+    net->needs_reset = false;
+    net->forward_pass_count = 0;
+    net->neuron_activations = 0;
+    network_reset(net);
+    network_free(current);
+    *current = fresh;
+    return 0;
+}
+
+/*****************************************************************************
+ *                                                                           *
+ *              PHASE 4 — SPARSE TRILLION-PARAMETER MODELS                   *
+ *                                                                           *
+ *  A dense float32 weight matrix of 10^12 entries would need 4 TB, so     *
+ *  sparse models keep the weight matrix LOGICAL: total_weights is the     *
+ *  declared parameter count (10^12 and beyond), while only nnz non-zero   *
+ *  entries are materialized as (index, value) pairs.  Layer sizes are     *
+ *  32-bit (wide_sizes[]), so e.g. 1000000,1000000,1000 declares exactly   *
+ *  10^12 weights.  The .nn file format is version 3 for these models.     *
+ *                                                                           *
+ *****************************************************************************/
+
+static int sparse_cmp(const void *a, const void *b)
+{
+    uint64_t ia = ((const SparseWeight *)a)->index;
+    uint64_t ib = ((const SparseWeight *)b)->index;
+    return ia < ib ? -1 : ia > ib ? 1 : 0;
+}
+
+/* Shared topology computation for sparse networks: fills the per-layer
+ * offsets and derives the logical totals with overflow checks. */
+static int sparse_topology(CompactNeuralNetwork *net,
+                           uint8_t layer_count,
+                           const uint32_t *layer_sizes)
+{
+    if (!net || !layer_sizes) { errno = EINVAL; return -1; }
+    if (layer_count < 2 || layer_count > MAX_LAYERS) { errno = EINVAL; return -1; }
+
+    for (uint8_t i = 0; i < layer_count; i++) {
+        if (layer_sizes[i] == 0 || layer_sizes[i] > MAX_NEURONS_PER_LAYER_WIDE) {
+            errno = EINVAL;
+            return -1;
+        }
+    }
+
+    net->topology.layer_count = layer_count;
+    net->sparse = true;
+    for (uint8_t i = 0; i < layer_count; i++) {
+        net->wide_sizes[i] = layer_sizes[i];
+        /* Keep the v2 view consistent (clamped) for status printing. */
+        net->topology.layer_sizes[i] =
+            layer_sizes[i] > MAX_NEURONS_PER_LAYER ? MAX_NEURONS_PER_LAYER
+                                                    : (uint16_t)layer_sizes[i];
+    }
+    net->topology.input_size =
+        layer_sizes[0] > MAX_NEURONS_PER_LAYER ? MAX_NEURONS_PER_LAYER
+                                               : (uint16_t)layer_sizes[0];
+    net->topology.output_size =
+        layer_sizes[layer_count - 1] > MAX_NEURONS_PER_LAYER
+            ? MAX_NEURONS_PER_LAYER
+            : (uint16_t)layer_sizes[layer_count - 1];
+    net->topology.reset_potential = RESET_POTENTIAL;
+
+    net->total_neurons = 0;
+    net->total_weights = 0;
+    net->total_biases = 0;
+    for (uint8_t i = 0; i < layer_count; i++) {
+        if (net->total_neurons > SIZE_MAX - layer_sizes[i]) {
+            errno = EOVERFLOW; return -1;
+        }
+        net->total_neurons += layer_sizes[i];
+    }
+    for (uint8_t i = 1; i < layer_count; i++) {
+        uint64_t w = (uint64_t)layer_sizes[i] * layer_sizes[i - 1];
+        if (net->total_weights > NET_MAX_TOTAL_WEIGHTS_LOGICAL ||
+            w > NET_MAX_TOTAL_WEIGHTS_LOGICAL - net->total_weights) {
+            errno = EFBIG; return -1;
+        }
+        net->total_weights += (size_t)w;
+        net->total_biases += layer_sizes[i];
+    }
+
+    net->layer_offsets[0] = 0;
+    for (uint8_t i = 1; i < layer_count; i++)
+        net->layer_offsets[i] = net->layer_offsets[i - 1] + layer_sizes[i - 1];
+    if (layer_count > 1) {
+        net->weight_offsets[0] = 0;
+        for (uint8_t i = 1; i < layer_count - 1; i++)
+            net->weight_offsets[i] = net->weight_offsets[i - 1] +
+                (size_t)layer_sizes[i] * layer_sizes[i - 1];
+    }
+    net->bias_offsets[0] = 0;
+    for (uint8_t i = 1; i < layer_count; i++)
+        net->bias_offsets[i] = net->bias_offsets[i - 1] + layer_sizes[i];
+    return 0;
+}
+
+int network_init_sparse(CompactNeuralNetwork *current, uint8_t layer_count,
+                        const uint32_t *layer_sizes, size_t nnz)
+{
+    if (!current) { errno = EINVAL; return -1; }
+    CompactNeuralNetwork fresh = {0};
+    CompactNeuralNetwork *net = &fresh;
+
+    if (sparse_topology(net, layer_count, layer_sizes) != 0)
+        return -1;
+
+    if (nnz == 0)
+        nnz = NET_SPARSE_DEFAULT_NNZ;
+    if (nnz > NET_SPARSE_MAX_NNZ || nnz > net->total_weights) {
+        errno = EFBIG;
+        return -1;
+    }
+
+    /* Dense state only: voltages, biases, input/output buffers.  The
+     * weight matrix stays logical; nnz entries are materialized. */
+    const size_t elem = sizeof(float);
+    size_t mem_size = net->total_neurons * elem      /* voltages */
+                    + net->total_neurons * elem      /* state */
+                    + net->total_neurons * elem      /* prev_state */
+                    + net->total_neurons * elem      /* energy */
+                    + net->total_biases * elem
+                    + (size_t)net->wide_sizes[0] * elem
+                    + (size_t)net->wide_sizes[layer_count - 1] * elem;
+    if (net->total_neurons > SIZE_MAX / elem ||
+        net->total_biases > SIZE_MAX / elem) { errno = EOVERFLOW; return -1; }
+
+    net->memory_block = aligned_malloc(mem_size, SIMD_ALIGNMENT);
+    net->sparse_weights = malloc(nnz * sizeof(SparseWeight));
+    if (!net->memory_block || !net->sparse_weights) {
+        if (net->memory_block) aligned_free(net->memory_block);
+        free(net->sparse_weights);
+        net->memory_block = NULL;
+        net->sparse_weights = NULL;
+        errno = ENOMEM;
+        return -1;
+    }
+    memset(net->memory_block, 0, mem_size);
+    net->memory_block_size = mem_size;
+
+    char *ptr = net->memory_block;
+    net->voltages = (float *)ptr; ptr += net->total_neurons * elem;
+    net->state    = (float *)ptr; ptr += net->total_neurons * elem;
+    net->prev_state = (float *)ptr; ptr += net->total_neurons * elem;
+    net->energy   = (float *)ptr; ptr += net->total_neurons * elem;
+    net->biases  = (float *)ptr; ptr += net->total_biases * elem;
+    net->input_buffer  = (float *)ptr; ptr += (size_t)net->wide_sizes[0] * elem;
+    net->output_buffer = (float *)ptr;
+    net->weights = NULL;   /* logical only */
+
+    /* Deterministic pseudo-random non-zero weights, sorted by index. */
+    for (size_t k = 0; k < nnz; k++) {
+        uint64_t h = (uint64_t)k * 0x9E3779B97F4A7C15ULL;
+        h ^= h >> 33; h *= 0xFF51AFD7ED558CCDULL; h ^= h >> 29;
+        uint64_t idx = h % (uint64_t)net->total_weights;
+        uint32_t seed = (uint32_t)(h >> 32) * 2654435761U;
+        float random = (float)(seed & 0x007FFFFF) / (float)0x007FFFFF;
+        net->sparse_weights[k].index = idx;
+        net->sparse_weights[k].value = random * 0.4f - 0.2f;
+    }
+    qsort(net->sparse_weights, nnz, sizeof(SparseWeight), sparse_cmp);
+    net->nnz = nnz;
+
+    for (size_t i = 0; i < net->total_neurons; i++)
+        {
+            net->voltages[i] = net->topology.reset_potential;
+            net->state[i] = 0.0f;
+        }
+    net->tau = DEFAULT_TAU;
+    net->dt = DEFAULT_DT;
+    net->last_input_sec = 0;
+    net->last_input_nsec = 0;
+    for (uint8_t i = 0; i < MAX_LAYERS; i++)
+        net->modulation[i] = 1.0f;
+    net->energy_budget = 0.0;
+    net->rate_mode = false;
+    net->f_max = DEFAULT_F_MAX;
+    net->rec_src = -1;
+    net->rec_dst = -1;
+    net->total_rec_weights = 0;
+    net->rec_weights = NULL;
+    net->slice_first = 0;
+    net->slice_last = 0;
+
     net->initialized = true;
     net->needs_reset = false;
     net->forward_pass_count = 0;
@@ -273,12 +498,16 @@ int network_init(CompactNeuralNetwork *current, uint8_t layer_count,
 void network_free(CompactNeuralNetwork *net)
 {
     if (!net) return;
-    
+
     if (net->memory_block) {
         aligned_free(net->memory_block);
         net->memory_block = NULL;
     }
-    
+    free(net->sparse_weights);   /* phase 4: sparse (v3) models */
+    net->sparse_weights = NULL;
+    free(net->rec_weights);      /* v4: top-down recurrent weights */
+    net->rec_weights = NULL;
+
     memset(net, 0, sizeof *net);
 }
 
@@ -286,80 +515,180 @@ void network_free(CompactNeuralNetwork *net)
 void network_reset(CompactNeuralNetwork *net)
 {
     if (!net || !net->initialized) return;
-    
-    /* Reset all neuron voltages to resting potential */
+
+    /* Reset all neuron voltages and leaky states to resting potential */
     for (size_t i = 0; i < net->total_neurons; i++) {
         net->voltages[i] = net->topology.reset_potential;
+        if (net->state)
+            net->state[i] = 0.0f;   /* resting baseline */
+        if (net->energy)
+            net->energy[i] = (float)net->energy_budget;
     }
-    
+
     /* Reset counters */
     net->forward_pass_count = 0;
     net->neuron_activations = 0;
     net->needs_reset = false;
-    memset(net->input_buffer, 0, net->topology.input_size * sizeof(float));
-    memset(net->output_buffer, 0, net->topology.output_size * sizeof(float));
-    memset(net->voltages, 0, net->topology.input_size * sizeof(float));
+    memset(net->input_buffer, 0, net_input_size(net) * sizeof(float));
+    memset(net->output_buffer, 0, net_output_size(net) * sizeof(float));
+    memset(net->voltages, 0, net_input_size(net) * sizeof(float));
     memset(net->voltages + net->layer_offsets[net->topology.layer_count - 1],
-           0, net->topology.output_size * sizeof(float));
+           0, net_output_size(net) * sizeof(float));
 }
 
+
+/* energy_gain — local fatigue gain: 1.0 at full budget, fading to 0
+ * as the neuron's energy is spent (0 budget = fatigue disabled). */
+static double energy_gain(const CompactNeuralNetwork *net, size_t i)
+{
+    if (net->energy_budget <= 0.0 || net->energy == NULL)
+        return 1.0;
+    double g = net->energy[i] / net->energy_budget;
+    return g < 0.0 ? 0.0 : g > 1.0 ? 1.0 : g;
+}
+
+/* energy_spend — each activation costs one unit of energy. */
+static void energy_spend(CompactNeuralNetwork *net, size_t i)
+{
+    if (net->energy_budget <= 0.0 || net->energy == NULL)
+        return;
+    if (net->energy[i] > 0.0f)
+        net->energy[i] -= 1.0f;
+}
 
 void network_forward(CompactNeuralNetwork *net)
 {
     if (!net || !net->initialized || net->topology.layer_count < 2) {
         return;
     }
-    
-    /* Copy input buffer to first layer voltages */
+
+    /* Snapshot the previous step's state: recurrent (top-down) weights
+     * read it, so the loop stays computable in a single sweep. */
+    if (net->state && net->prev_state)
+        memcpy(net->prev_state, net->state,
+               net->total_neurons * sizeof(float));
+
+    /* Copy input buffer to the first COMPUTED layer's voltages and state
+     * (phase E3: with a slice A:B active, that layer is A-1's successor). */
     if (net->input_buffer) {
-        memcpy(net->voltages, net->input_buffer,
-               net->topology.input_size * sizeof(float));
+        size_t in = net_slice_in_size(net);
+        size_t in_offset = net->layer_offsets[net_slice_first(net) - 1];
+        memcpy(net->voltages + in_offset, net->input_buffer, in * sizeof(float));
+        if (net->state)
+            memcpy(net->state + in_offset, net->input_buffer, in * sizeof(float));
     }
-    
-    /* Process each layer (starting from first hidden layer) */
-    for (int layer = 1; layer < net->topology.layer_count; layer++) {
-        size_t prev_size = net->topology.layer_sizes[layer - 1];
-        size_t curr_size = net->topology.layer_sizes[layer];
+
+    /* Leaky decay factor: state = (1 - dt/tau) * state + input */
+    double leak = 1.0 - net->dt / net->tau;
+    if (!(leak >= 0.0)) leak = 0.0;          /* tau <= dt: no memory */
+    if (leak > 1.0) leak = 1.0;
+
+    /* Process each computed layer (phase E3: the slice range when set) */
+    for (int layer = net_slice_first(net);
+         layer <= net_slice_last(net); layer++) {
+        size_t prev_size = net_layer_size(net, layer - 1);
+        size_t curr_size = net_layer_size(net, layer);
         size_t prev_offset = net->layer_offsets[layer - 1];
         size_t curr_offset = net->layer_offsets[layer];
-        
-        /* Offsets are generated at initialization and validated on load. */
         size_t weight_offset = net->weight_offsets[layer - 1];
-        
         size_t bias_offset = net->bias_offsets[layer - 1];
-        
-        /* Process each neuron in current layer */
+        /* Per-layer neuromodulation gain (1.0 = off). */
+        double gain = net->modulation[layer];
+        /* Top-down recurrence into this layer, from prev step's state. */
+        const float *rec_src_state = NULL;
+        size_t rec_src_size = 0;
+
+        if (net->rec_src >= 0 && net->rec_dst == layer
+            && net->rec_weights != NULL) {
+            rec_src_state = net->prev_state + net->layer_offsets[net->rec_src];
+            rec_src_size = net_layer_size(net, net->rec_src);
+            /* rec weights are [curr x src], row-major */
+        }
+
+        if (net->sparse) {
+            /* Sparse (v3) weight matrix: scatter-add the nnz entries of
+             * this layer, then leaky-integrate and squash. */
+            double *acc = calloc(curr_size, sizeof(double));
+            if (!acc) return;   /* keep previous state on OOM */
+            for (size_t n = 0; n < curr_size; n++)
+                acc[n] = net->biases[bias_offset + n];
+            uint64_t lo = weight_offset;
+            uint64_t hi = weight_offset + (uint64_t)curr_size * prev_size;
+            for (size_t k = 0; k < net->nnz; k++) {
+                uint64_t idx = net->sparse_weights[k].index;
+                if (idx < lo) continue;
+                if (idx >= hi) break;
+                uint64_t rel = idx - lo;
+                size_t n = (size_t)(rel / prev_size);
+                size_t p = (size_t)(rel % prev_size);
+                acc[n] += (double)net->voltages[prev_offset + p]
+                        * net->sparse_weights[k].value;
+            }
+            for (size_t n = 0; n < curr_size; n++) {
+                if (rec_src_state != NULL) {
+                    double rs = 0;
+                    for (size_t p = 0; p < rec_src_size; p++)
+                        rs += (double)rec_src_state[p]
+                            * net->rec_weights[n * rec_src_size + p];
+                    acc[n] += rs;
+                }
+                float *st = &net->state[curr_offset + n];
+                *st = (float)(leak * *st + acc[n]);
+                double eg = energy_gain(net, curr_offset + n);
+                double e = exp(-fabs(*st * gain * eg));
+                net->voltages[curr_offset + n] = (float)(*st * gain * eg >= 0
+                    ? 1.0 / (1.0 + e) : e / (1.0 + e));
+                energy_spend(net, curr_offset + n);
+                net->neuron_activations++;
+            }
+            free(acc);
+            continue;
+        }
+
+        /* Process each neuron in current layer (dense path) */
         for (size_t n = 0; n < curr_size; n++) {
-            /* Start with bias */
             double sum = net->biases[bias_offset + n];
-            
-            /* Dot product of the previous layer's activations (v) with
-             * this neuron's row of the weight matrix (w): the heart of
-             * the forward pass. */
             float *w = net->weights + weight_offset + n * prev_size;
             float *v = net->voltages + prev_offset;
-            
+
             for (size_t p = 0; p < prev_size; p++) {
                 sum += (double)v[p] * w[p];
             }
-            
-            /* Apply sigmoid activation */
-            /* Double accumulation keeps finite float32 products finite.
-             * Stable sigmoid also avoids exponential overflow. */
-            double e = exp(-fabs(sum));
-            net->voltages[curr_offset + n] = (float)(sum >= 0
+            /* Top-down recurrence, one step delayed. */
+            if (rec_src_state != NULL) {
+                for (size_t p = 0; p < rec_src_size; p++)
+                    sum += (double)rec_src_state[p]
+                         * net->rec_weights[n * rec_src_size + p];
+            }
+            /* Leaky integration into the hidden state. */
+            float *st = &net->state[curr_offset + n];
+            *st = (float)(leak * *st + sum);
+            /* Squash with the layer gain and the local energy gain. */
+            double eg = energy_gain(net, curr_offset + n);
+            double x = *st * gain * eg;
+            double e = exp(-fabs(x));
+            net->voltages[curr_offset + n] = (float)(x >= 0
                 ? 1.0 / (1.0 + e) : e / (1.0 + e));
+            energy_spend(net, curr_offset + n);
             net->neuron_activations++;
         }
     }
-    
-    /* Copy output layer to output buffer */
+
+    /* Copy the last COMPUTED layer to the output buffer; in rate mode the
+     * probability becomes a firing frequency f = f_max * sigmoid(state). */
     if (net->output_buffer) {
-        size_t out_offset = net->layer_offsets[net->topology.layer_count - 1];
-        memcpy(net->output_buffer, net->voltages + out_offset,
-               net->topology.output_size * sizeof(float));
+        size_t out_offset = net->layer_offsets[net_slice_last(net)];
+        size_t n_out = net_slice_out_size(net);
+        if (net->rate_mode) {
+            for (size_t i = 0; i < n_out; i++)
+                net->output_buffer[i] =
+                    (float)(net->f_max * net->voltages[out_offset + i]);
+        } else {
+            memcpy(net->output_buffer, net->voltages + out_offset,
+                   n_out * sizeof(float));
+        }
     }
-    
+
     net->forward_pass_count++;
 }
 
@@ -416,7 +745,53 @@ int parse_config_string(const char *config_str,
         errno = EINVAL;
         return -1;
     }
-    
+
+    return count;
+}
+
+/* Phase 4: 32-bit variant for sparse models.  Values up to
+ * MAX_NEURONS_PER_LAYER_WIDE (10^6) are accepted; the caller decides
+ * between the dense (v2) and sparse (v3) initializer. */
+int parse_config_string_wide(const char *config_str,
+                             uint32_t *layer_sizes,
+                             int max_layers)
+{
+    if (!config_str || !layer_sizes || max_layers < 2 || max_layers > MAX_LAYERS) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    const char *ptr = config_str;
+    int count = 0;
+
+    while (*ptr != '\0') {
+        while (isspace((unsigned char)*ptr) || *ptr == ',') ptr++;
+        if (*ptr == '\0') break;
+        if (count == max_layers) { errno = EINVAL; return -1; }
+
+        errno = 0;
+        char *endptr;
+        long long value = strtoll(ptr, &endptr, 10);
+
+        if (ptr == endptr || errno == ERANGE ||
+            (*endptr && *endptr != ',' && !isspace((unsigned char)*endptr))) {
+            errno = EINVAL;
+            return -1;
+        }
+        if (value < 1 || value > (long long)MAX_NEURONS_PER_LAYER_WIDE) {
+            errno = EINVAL;
+            return -1;
+        }
+
+        layer_sizes[count++] = (uint32_t)value;
+        ptr = endptr;
+    }
+
+    if (count < 2) {
+        errno = EINVAL;
+        return -1;
+    }
+
     return count;
 }
 
@@ -431,14 +806,21 @@ bool parse_input_string(CompactNeuralNetwork *net,
     
     const char *ptr = input_str;
     size_t idx = 0;
-    float values[MAX_NEURONS_PER_LAYER];
-    
+    /* Phase 4: sparse models can declare a huge input layer; a 256 KB
+     * stack array would overflow, so allocate the exact input size.
+     * Phase E3: with a slice A:B active the expected width is the size
+     * of layer A-1 (validated against the buffer capacity by the
+     * `slice` command itself). */
+    size_t in_size = net_slice_in_size(net);
+    float *values = malloc(in_size * sizeof(float));
+    if (!values) { errno = ENOMEM; return false; }
+
     /* Parse comma or space separated values */
     while (*ptr != '\0') {
         /* Skip separators */
         while (*ptr == ',' || isspace((unsigned char)*ptr)) ptr++;
         if (*ptr == '\0') break;
-        if (idx == net->topology.input_size) { errno = EINVAL; return false; }
+        if (idx == in_size) { free(values); errno = EINVAL; return false; }
         
         /* Parse float */
         errno = 0;
@@ -447,7 +829,9 @@ bool parse_input_string(CompactNeuralNetwork *net,
         
         if (ptr == endptr || errno == ERANGE || !isfinite(val) ||
             (*endptr && *endptr != ',' && !isspace((unsigned char)*endptr))) {
-            /* Invalid number - fail parsing */
+            /* Invalid number - fail parsing (E6 fuzz found the leak:
+             * this path returned without freeing VALUES). */
+            free(values);
             errno = EINVAL;
             return false;
         }
@@ -457,12 +841,21 @@ bool parse_input_string(CompactNeuralNetwork *net,
     }
     
     /* Only execute forward pass if we got all required inputs */
-    if (idx == net->topology.input_size) {
+    if (idx == in_size) {
+        struct timespec ts;
+
         memcpy(net->input_buffer, values, idx * sizeof(float));
+        free(values);
+        /* Timestamp the input (monotonic clock). */
+        if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+            net->last_input_sec = (int64_t)ts.tv_sec;
+            net->last_input_nsec = (int64_t)ts.tv_nsec;
+        }
         network_forward(net);
         return true;
     }
-    
+
+    free(values);
     errno = EINVAL;
     return false;
 }
@@ -486,10 +879,51 @@ static bool network_save_fd(const CompactNeuralNetwork *net, int fd)
 
     /* --- File header: magic number and format version --- */
     uint32_t magic   = NET_FILE_MAGIC;
-    uint16_t version = NET_FILE_VERSION;
+    uint16_t version = net->sparse ? NET_FILE_VERSION_SPARSE
+                                   : NET_FILE_VERSION_BIO;
     if (fwrite(&magic,   sizeof(magic),   1, fp) != 1) { fclose(fp); return false; }
     if (fwrite(&version, sizeof(version), 1, fp) != 1) { fclose(fp); return false; }
-    
+
+    /* Phase 4: sparse (v3) files serialize the 32-bit topology plus
+     * the nnz materialized weight entries instead of the dense matrix. */
+    if (net->sparse) {
+        NetworkTopologyV3 topo3 = {0};
+        topo3.layer_count = net->topology.layer_count;
+        for (uint8_t i = 0; i < topo3.layer_count; i++)
+            topo3.layer_sizes[i] = net->wide_sizes[i];
+        topo3.input_size  = net->wide_sizes[0];
+        topo3.output_size = net->wide_sizes[topo3.layer_count - 1];
+        topo3.reset_potential = net->topology.reset_potential;
+        if (fwrite(&topo3, sizeof(topo3), 1, fp) != 1) { fclose(fp); return false; }
+        if (fwrite(&net->total_neurons, sizeof(size_t), 1, fp) != 1 ||
+            fwrite(&net->total_weights, sizeof(size_t), 1, fp) != 1 ||
+            fwrite(&net->total_biases,  sizeof(size_t), 1, fp) != 1 ||
+            fwrite(&net->nnz,           sizeof(size_t), 1, fp) != 1) {
+            fclose(fp); return false;
+        }
+        if (fwrite(net->layer_offsets, sizeof(size_t),
+                   topo3.layer_count, fp) != topo3.layer_count ||
+            fwrite(net->weight_offsets, sizeof(size_t),
+                   topo3.layer_count - 1, fp) != (size_t)(topo3.layer_count - 1) ||
+            fwrite(net->bias_offsets, sizeof(size_t),
+                   topo3.layer_count, fp) != topo3.layer_count ||
+            fwrite(net->sparse_weights, sizeof(SparseWeight),
+                   net->nnz, fp) != net->nnz ||
+            fwrite(net->voltages, sizeof(float), net->total_neurons, fp) !=
+                net->total_neurons ||
+            fwrite(net->biases, sizeof(float), net->total_biases, fp) !=
+                net->total_biases) {
+            fclose(fp); return false;
+        }
+        if (fflush(fp) != 0 || fsync(fileno(fp)) != 0) {
+            int error = errno;
+            fclose(fp);
+            errno = error;
+            return false;
+        }
+        return fclose(fp) == 0;
+    }
+
     /* Write topology */
     if (fwrite(&net->topology, sizeof(NetworkTopology), 1, fp) != 1) {
         fclose(fp); return false;
@@ -540,7 +974,32 @@ static bool network_save_fd(const CompactNeuralNetwork *net, int fd)
         net->total_biases) {
         fclose(fp); return false;
     }
-    
+
+    /* v4 extra block: brain-inspired dynamic state (appended after the
+     * v2 payload; v2 readers stop at biases, v4 readers get all). */
+    if (fwrite(net->state, sizeof(float), net->total_neurons, fp) !=
+        net->total_neurons ||
+        fwrite(net->energy, sizeof(float), net->total_neurons, fp) !=
+        net->total_neurons ||
+        fwrite(&net->tau, sizeof(double), 1, fp) != 1 ||
+        fwrite(&net->dt, sizeof(double), 1, fp) != 1 ||
+        fwrite(&net->last_input_sec, sizeof(int64_t), 1, fp) != 1 ||
+        fwrite(&net->last_input_nsec, sizeof(int64_t), 1, fp) != 1 ||
+        fwrite(net->modulation, sizeof(float), MAX_LAYERS, fp) != MAX_LAYERS ||
+        fwrite(&net->energy_budget, sizeof(double), 1, fp) != 1 ||
+        fwrite(&net->rate_mode, sizeof(bool), 1, fp) != 1 ||
+        fwrite(&net->f_max, sizeof(double), 1, fp) != 1 ||
+        fwrite(&net->rec_src, sizeof(int32_t), 1, fp) != 1 ||
+        fwrite(&net->rec_dst, sizeof(int32_t), 1, fp) != 1 ||
+        fwrite(&net->total_rec_weights, sizeof(size_t), 1, fp) != 1) {
+        fclose(fp); return false;
+    }
+    if (net->total_rec_weights > 0 &&
+        fwrite(net->rec_weights, sizeof(float), net->total_rec_weights, fp)
+            != net->total_rec_weights) {
+        fclose(fp); return false;
+    }
+
     if (fflush(fp) != 0 || fsync(fileno(fp)) != 0) {
         int error = errno;
         fclose(fp);
@@ -581,6 +1040,238 @@ bool network_save(const CompactNeuralNetwork *net, const char *filename)
 }
 
 
+/* Phase 4: load a sparse (v3) model file.  Takes ownership of FP and
+ * FILE_STAT on both success and failure.  Same transactional contract
+ * as the v2 loader: *net is only replaced once everything validated. */
+static bool network_load_v3(CompactNeuralNetwork *net, FILE *fp,
+                            const struct stat *file_stat)
+{
+    NetworkTopologyV3 topo3 = {0};
+    SparseWeight *entries = NULL;
+    void *block = NULL;
+
+    if (fread(&topo3, sizeof(topo3), 1, fp) != 1) goto fail;
+
+    if (topo3.layer_count < 2 || topo3.layer_count > MAX_LAYERS ||
+        !isfinite(topo3.reset_potential)) {
+        errno = EINVAL;
+        goto fail;
+    }
+
+    size_t total_neurons = 0, total_weights = 0, total_biases = 0;
+    for (uint8_t i = 0; i < topo3.layer_count; i++) {
+        uint32_t s = topo3.layer_sizes[i];
+        if (s == 0 || s > MAX_NEURONS_PER_LAYER_WIDE) {
+            errno = EINVAL;
+            goto fail;
+        }
+        if (total_neurons > SIZE_MAX - s) { errno = EOVERFLOW; goto fail; }
+        total_neurons += s;
+    }
+    if (topo3.input_size != topo3.layer_sizes[0] ||
+        topo3.output_size != topo3.layer_sizes[topo3.layer_count - 1]) {
+        errno = EINVAL;
+        goto fail;
+    }
+    for (uint8_t i = 1; i < topo3.layer_count; i++) {
+        uint64_t w = (uint64_t)topo3.layer_sizes[i] * topo3.layer_sizes[i - 1];
+        if (w > NET_MAX_TOTAL_WEIGHTS_LOGICAL - total_weights) {
+            errno = EFBIG;
+            goto fail;
+        }
+        total_weights += (size_t)w;
+        total_biases  += topo3.layer_sizes[i];
+    }
+
+    size_t f_neurons = 0, f_weights = 0, f_biases = 0, nnz = 0;
+    if (fread(&f_neurons, sizeof(size_t), 1, fp) != 1) goto fail;
+    if (fread(&f_weights, sizeof(size_t), 1, fp) != 1) goto fail;
+    if (fread(&f_biases,  sizeof(size_t), 1, fp) != 1) goto fail;
+    if (fread(&nnz,       sizeof(size_t), 1, fp) != 1) goto fail;
+
+    if (f_neurons != total_neurons || f_weights != total_weights ||
+        f_biases != total_biases) {
+        errno = EINVAL;
+        goto fail;
+    }
+    if (nnz > NET_SPARSE_MAX_NNZ || nnz > total_weights) {
+        errno = EFBIG;
+        goto fail;
+    }
+
+    size_t layer_offsets [MAX_LAYERS] = {0};
+    size_t weight_offsets[MAX_LAYERS - 1] = {0};
+    size_t bias_offsets  [MAX_LAYERS] = {0};
+    if (fread(layer_offsets, sizeof(size_t),
+              topo3.layer_count, fp) != topo3.layer_count) goto fail;
+    if (fread(weight_offsets, sizeof(size_t),
+              topo3.layer_count - 1, fp) != (size_t)(topo3.layer_count - 1))
+        goto fail;
+    if (fread(bias_offsets, sizeof(size_t),
+              topo3.layer_count, fp) != topo3.layer_count) goto fail;
+
+    size_t expected_layer = 0, expected_bias = 0, expected_weight = 0;
+    for (uint8_t i = 0; i < topo3.layer_count; i++) {
+        if (layer_offsets[i] != expected_layer ||
+            bias_offsets[i] != expected_bias) {
+            errno = EINVAL;
+            goto fail;
+        }
+        expected_layer += topo3.layer_sizes[i];
+        if (i + 1 < topo3.layer_count) {
+            if (weight_offsets[i] != expected_weight) {
+                errno = EINVAL;
+                goto fail;
+            }
+            expected_weight += (size_t)topo3.layer_sizes[i]
+                             * topo3.layer_sizes[i + 1];
+            expected_bias += topo3.layer_sizes[i + 1];
+        }
+    }
+
+    const size_t elem = sizeof(float);
+    if (total_neurons > SIZE_MAX / elem || total_biases > SIZE_MAX / elem ||
+        nnz > SIZE_MAX / sizeof(SparseWeight)) {
+        errno = EOVERFLOW;
+        goto fail;
+    }
+    size_t mem_size = total_neurons * elem          /* voltages */
+                    + total_neurons * elem          /* state */
+                    + total_neurons * elem          /* prev_state */
+                    + total_neurons * elem          /* energy */
+                    + total_biases * elem
+                    + (size_t)topo3.input_size * elem
+                    + (size_t)topo3.output_size * elem;
+
+    off_t position = ftello(fp);
+    size_t payload = nnz * sizeof(SparseWeight)
+                   + (total_neurons + total_biases) * elem;
+    if (position < 0 || file_stat->st_size < position ||
+        (uintmax_t)(file_stat->st_size - position) != payload) {
+        errno = EINVAL;
+        goto fail;
+    }
+
+    block = aligned_malloc(mem_size, SIMD_ALIGNMENT);
+    entries = malloc(nnz ? nnz * sizeof(SparseWeight) : 1);
+    if (!block || !entries) {
+        errno = ENOMEM;
+        goto fail_block;
+    }
+
+    if (fread(entries, sizeof(SparseWeight), nnz, fp) != nnz)
+        goto fail_block;
+    /* Entries must be sorted and in range; duplicates are harmless
+     * (they just add up), out-of-range indices are not. */
+    for (size_t k = 0; k < nnz; k++) {
+        if (!isfinite(entries[k].value) ||
+            entries[k].index >= (uint64_t)total_weights ||
+            (k > 0 && entries[k].index < entries[k - 1].index)) {
+            errno = EINVAL;
+            goto fail_block;
+        }
+    }
+
+    char  *p     = (char *)block;
+    float *volt  = (float *)p; p += total_neurons * elem;
+    float *st    = (float *)p; p += total_neurons * elem;
+    float *pst   = (float *)p; p += total_neurons * elem;
+    float *eny   = (float *)p; p += total_neurons * elem;
+    float *bs    = (float *)p; p += total_biases  * elem;
+    float *inb   = (float *)p; p += (size_t)topo3.input_size  * elem;
+    float *outb  = (float *)p;
+
+    if (fread(volt, elem, total_neurons, fp) != total_neurons) goto fail_block;
+    if (fread(bs,   elem, total_biases,  fp) != total_biases ) goto fail_block;
+    for (size_t i = 0; i < total_neurons; i++)
+        if (!isfinite(volt[i])) { errno = EINVAL; goto fail_block; }
+    for (size_t i = 0; i < total_biases; i++)
+        if (!isfinite(bs[i])) { errno = EINVAL; goto fail_block; }
+
+    if (fgetc(fp) != EOF) { errno = EINVAL; goto fail_block; }
+    if (ferror(fp)) { errno = EIO; goto fail_block; }
+    memcpy(inb, volt, topo3.input_size * elem);
+    memcpy(outb, volt + layer_offsets[topo3.layer_count - 1],
+           topo3.output_size * elem);
+    for (size_t i = 0; i < total_neurons; i++) {
+        st[i] = 0.0f;
+        pst[i] = 0.0f;
+        eny[i] = 0.0f;
+    }
+
+    fclose(fp);
+
+    if (net->initialized && net->memory_block)
+        aligned_free(net->memory_block);
+    free(net->sparse_weights);
+
+    memset(&net->topology, 0, sizeof(net->topology));
+    net->topology.layer_count = topo3.layer_count;
+    for (uint8_t i = 0; i < topo3.layer_count; i++) {
+        net->topology.layer_sizes[i] =
+            topo3.layer_sizes[i] > MAX_NEURONS_PER_LAYER
+                ? MAX_NEURONS_PER_LAYER : (uint16_t)topo3.layer_sizes[i];
+        net->wide_sizes[i] = topo3.layer_sizes[i];
+    }
+    net->topology.input_size =
+        topo3.input_size > MAX_NEURONS_PER_LAYER ? MAX_NEURONS_PER_LAYER
+                                                 : (uint16_t)topo3.input_size;
+    net->topology.output_size =
+        topo3.output_size > MAX_NEURONS_PER_LAYER ? MAX_NEURONS_PER_LAYER
+                                                  : (uint16_t)topo3.output_size;
+    net->topology.reset_potential = topo3.reset_potential;
+    net->sparse = true;
+    net->nnz = nnz;
+    net->sparse_weights = entries;
+    net->total_neurons = total_neurons;
+    net->total_weights = total_weights;
+    net->total_biases  = total_biases;
+    memcpy(net->layer_offsets,  layer_offsets,  sizeof(layer_offsets));
+    memcpy(net->weight_offsets, weight_offsets, sizeof(weight_offsets));
+    memcpy(net->bias_offsets,   bias_offsets,   sizeof(bias_offsets));
+    net->memory_block      = block;
+    net->memory_block_size = mem_size;
+    net->voltages          = volt;
+    net->state             = st;
+    net->prev_state        = pst;
+    net->energy            = eny;
+    net->tau               = DEFAULT_TAU;
+    net->dt                = DEFAULT_DT;
+    net->last_input_sec    = 0;
+    net->last_input_nsec   = 0;
+    for (uint8_t i = 0; i < MAX_LAYERS; i++)
+        net->modulation[i] = 1.0f;
+    net->energy_budget     = 0.0;
+    net->rate_mode         = false;
+    net->f_max             = DEFAULT_F_MAX;
+    net->rec_weights       = NULL;
+    net->rec_src           = -1;
+    net->rec_dst           = -1;
+    net->total_rec_weights = 0;
+    net->weights           = NULL;
+    net->biases            = bs;
+    net->input_buffer      = inb;
+    net->output_buffer     = outb;
+    net->slice_first        = 0;
+    net->slice_last         = 0;
+    net->initialized        = true;
+    net->needs_reset        = false;
+    net->forward_pass_count = 0;
+    net->neuron_activations = 0;
+    return true;
+
+fail_block:
+    aligned_free(block);
+    free(entries);
+fail:
+    {
+        int error = feof(fp) ? EINVAL : (ferror(fp) ? EIO : errno);
+        fclose(fp);
+        errno = error;
+    }
+    return false;
+}
+
 bool network_load(CompactNeuralNetwork *net, const char *filename)
 {
     if (!net || !filename) {
@@ -612,7 +1303,15 @@ bool network_load(CompactNeuralNetwork *net, const char *filename)
     /* ---- 1. File header ---- */
     if (fread(&magic,   sizeof(magic),   1, fp) != 1) goto fail;
     if (fread(&version, sizeof(version), 1, fp) != 1) goto fail;
-    if (magic != NET_FILE_MAGIC || version != NET_FILE_VERSION) {
+    if (magic != NET_FILE_MAGIC) {
+        errno = EINVAL;
+        goto fail;
+    }
+    /* Phase 4: v3 files are sparse models and take a dedicated loader
+     * (which assumes ownership of FP on both paths). */
+    if (version == NET_FILE_VERSION_SPARSE)
+        return network_load_v3(net, fp, &file_stat);
+    if (version != NET_FILE_VERSION && version != NET_FILE_VERSION_BIO) {
         errno = EINVAL;
         goto fail;
     }
@@ -629,7 +1328,7 @@ bool network_load(CompactNeuralNetwork *net, const char *filename)
     size_t total_neurons = 0;
     for (uint8_t i = 0; i < topo.layer_count; i++) {
         uint16_t s = topo.layer_sizes[i];
-        if (s == 0 || s > MAX_NEURONS_PER_LAYER) {
+        if (s == 0) {   /* >65535 is impossible for uint16_t */
             errno = EINVAL;
             goto fail;
         }
@@ -725,7 +1424,10 @@ bool network_load(CompactNeuralNetwork *net, const char *filename)
     }
 
     size_t mem_size =
-        total_neurons * elem +
+        total_neurons * elem +          /* voltages */
+        total_neurons * elem +          /* state */
+        total_neurons * elem +          /* prev_state */
+        total_neurons * elem +          /* energy */
         total_weights * elem +
         total_biases  * elem +
         (size_t)topo.input_size  * elem +
@@ -735,8 +1437,18 @@ bool network_load(CompactNeuralNetwork *net, const char *filename)
      * fread checks below still handle files changed after this check. */
     off_t position = ftello(fp);
     size_t payload = (total_neurons + total_weights + total_biases) * elem;
+    size_t extra = 0;
+    if (version == NET_FILE_VERSION_BIO) {
+        extra = 2 * total_neurons * elem          /* state + energy */
+              + 4 * sizeof(double)                 /* tau, dt, energy_budget, f_max */
+              + 2 * sizeof(int64_t)                /* last input timestamp */
+              + MAX_LAYERS * sizeof(float)         /* modulation */
+              + sizeof(bool) + sizeof(int32_t) * 2 + sizeof(size_t);
+        /* rec_weights length is only known after reading the header of
+         * the extra block; checked again right after reading it. */
+    }
     if (position < 0 || file_stat.st_size < position ||
-        (uintmax_t)(file_stat.st_size - position) != payload) {
+        (uintmax_t)(file_stat.st_size - position) < payload + extra) {
         errno = EINVAL;
         goto fail;
     }
@@ -751,6 +1463,9 @@ bool network_load(CompactNeuralNetwork *net, const char *filename)
      * exactly the layout documented in neuron.h. */
     char  *p     = (char *)block;
     float *volt  = (float *)p; p += total_neurons * elem;
+    float *st    = (float *)p; p += total_neurons * elem;
+    float *pst   = (float *)p; p += total_neurons * elem;
+    float *eny   = (float *)p; p += total_neurons * elem;
     float *wts   = (float *)p; p += total_weights * elem;
     float *bs    = (float *)p; p += total_biases  * elem;
     float *inb   = (float *)p; p += (size_t)topo.input_size  * elem;
@@ -768,13 +1483,79 @@ bool network_load(CompactNeuralNetwork *net, const char *filename)
         if (!isfinite(bs[i])) { errno = EINVAL; goto fail_block; }
 
     /* ---- 7. Reject trailing garbage after the declared data ---- */
-    if (fgetc(fp) != EOF) {
-        errno = EINVAL;
-        goto fail_block;
+    /* v4 extra block: leaky state, energy, time constants, timestamp,
+     * modulation gains, rate mode and recurrent weights. */
+    double tau = DEFAULT_TAU, dt = DEFAULT_DT, energy_budget = 0.0;
+    double f_max = DEFAULT_F_MAX;
+    int64_t li_sec = 0, li_nsec = 0;
+    float modulation[MAX_LAYERS];
+    bool rate_mode = false;
+    int32_t rec_src = -1, rec_dst = -1;
+    size_t total_rec = 0;
+    float *rec_w = NULL;
+
+    for (int i = 0; i < MAX_LAYERS; i++)
+        modulation[i] = 1.0f;
+    if (version == NET_FILE_VERSION_BIO) {
+        if (fread(st, elem, total_neurons, fp) != total_neurons ||
+            fread(eny, elem, total_neurons, fp) != total_neurons ||
+            fread(&tau, sizeof(double), 1, fp) != 1 ||
+            fread(&dt, sizeof(double), 1, fp) != 1 ||
+            fread(&li_sec, sizeof(int64_t), 1, fp) != 1 ||
+            fread(&li_nsec, sizeof(int64_t), 1, fp) != 1 ||
+            fread(modulation, sizeof(float), MAX_LAYERS, fp) != MAX_LAYERS ||
+            fread(&energy_budget, sizeof(double), 1, fp) != 1 ||
+            fread(&rate_mode, sizeof(bool), 1, fp) != 1 ||
+            fread(&f_max, sizeof(double), 1, fp) != 1 ||
+            fread(&rec_src, sizeof(int32_t), 1, fp) != 1 ||
+            fread(&rec_dst, sizeof(int32_t), 1, fp) != 1 ||
+            fread(&total_rec, sizeof(size_t), 1, fp) != 1)
+            goto fail_block;
+        /* validate scalars before trusting them */
+        if (!isfinite(tau) || tau <= 0.0 || !isfinite(dt) || dt <= 0.0 ||
+            !isfinite(energy_budget) || energy_budget < 0.0 ||
+            !isfinite(f_max) || f_max <= 0.0 ||
+            total_rec > NET_MAX_TOTAL_WEIGHTS ||
+            (total_rec > 0 && (rec_src < 0 || rec_dst < 0 ||
+                               rec_src >= topo.layer_count ||
+                               rec_dst >= topo.layer_count)))
+            { errno = EINVAL; goto fail_block; }
+        for (size_t i = 0; i < total_neurons; i++)
+            if (!isfinite(st[i]) || !isfinite(eny[i])) {
+                errno = EINVAL; goto fail_block;
+            }
+        if (total_rec > 0) {
+            rec_w = malloc(total_rec * elem);
+            if (!rec_w) { errno = ENOMEM; goto fail_block; }
+            if (fread(rec_w, elem, total_rec, fp) != total_rec) {
+                free(rec_w); errno = EINVAL; goto fail_block;
+            }
+            for (size_t i = 0; i < total_rec; i++)
+                if (!isfinite(rec_w[i])) {
+                    free(rec_w); errno = EINVAL; goto fail_block;
+                }
+        }
+        /* exact length: no trailing bytes after the v4 block */
+        if (fgetc(fp) != EOF) {
+            free(rec_w);
+            errno = EINVAL;
+            goto fail_block;
+        }
+    } else {
+        /* v2 file: default dynamics, state at rest potential */
+        for (size_t i = 0; i < total_neurons; i++) {
+            st[i] = 0.0f;
+            eny[i] = 0.0f;
+        }
+        if (fgetc(fp) != EOF) {
+            errno = EINVAL;
+            goto fail_block;
+        }
     }
-    if (ferror(fp)) { errno = EIO; goto fail_block; }
+    if (ferror(fp)) { free(rec_w); errno = EIO; goto fail_block; }
     memcpy(inb, volt, topo.input_size * elem);
     memcpy(outb, volt + layer_offsets[topo.layer_count - 1], topo.output_size * elem);
+    memcpy(pst, st, total_neurons * elem);
 
     fclose(fp);
     fp = NULL;
@@ -795,11 +1576,30 @@ bool network_load(CompactNeuralNetwork *net, const char *filename)
     net->memory_block      = block;
     net->memory_block_size = mem_size;
     net->voltages          = volt;
+    net->state             = st;
+    net->prev_state        = pst;
+    net->energy            = eny;
     net->weights           = wts;
     net->biases            = bs;
     net->input_buffer      = inb;
     net->output_buffer     = outb;
 
+    net->tau               = tau;
+    net->dt                = dt;
+    net->last_input_sec    = li_sec;
+    net->last_input_nsec   = li_nsec;
+    memcpy(net->modulation, modulation, sizeof modulation);
+    net->energy_budget     = energy_budget;
+    net->rate_mode         = rate_mode;
+    net->f_max             = f_max;
+    free(net->rec_weights);
+    net->rec_weights       = rec_w;
+    net->rec_src           = rec_src;
+    net->rec_dst           = rec_dst;
+    net->total_rec_weights = total_rec;
+
+    net->slice_first        = 0;
+    net->slice_last         = 0;
     net->initialized        = true;
     net->needs_reset        = false;
     net->forward_pass_count = 0;

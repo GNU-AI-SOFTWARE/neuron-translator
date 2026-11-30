@@ -29,6 +29,26 @@ cores; they do not validate Mach RPC integration.
 - **Contiguous memory layout**: All data in single block
 - **Low overhead**: Designed for thousands of neurons
 
+### Biological correspondences (format v4, brain-inspired dynamics)
+
+| Biology | Implementation | Command |
+|---|---|---|
+| neuron (soma) | sigmoid unit with hidden state | — |
+| synapse | float32 weight (dense, or sparse entry in v3) | — |
+| membrane time constant | leaky integration `state = (1-dt/tau)*state + Σw·x` | `tau 20.0`, `dt 1.0` |
+| resting potential | `reset_potential` (voltage reset) | `reset` |
+| cortical top-down loops | recurrent weights, one step delayed (`prev_state`) | `topology 10,20,5 rec 20:10` |
+| neuromodulation (dopamine/attention) | per-layer gain on the sigmoid slope | `mod 1.0,1.2,0.8` |
+| fatigue / habituation | per-neuron energy budget, local gain fade | `energy 100` |
+| firing rate coding | output = `f_max · sigmoid(state)` | `mode rate`, `fmax 100` |
+| cortical columns (population vote) | N mounted instances, weighted mean | `scripts/vote.sh "…" N "w…"` |
+| plasticity (learning) | **external trainer only**, emits `.nn` files | `save`/`load` |
+
+Each `input` is timestamped (`last_input`, CLOCK_MONOTONIC, shown in
+status). **Limits of the analogy**: this is a rate-model toy — real
+neurons have ~10 000 synapses each with per-synapse chemistry, spiking
+dynamics, glia, etc.; scale here is thousands of units, not 10^11.
+
 ## Specification Compliance
 
 This implementation complies with:
@@ -117,11 +137,14 @@ what the code does with them:
   `load <file>` command. A `.nn` file is produced either by the
   `save <file>` command of another instance, or by an **external
   trainer** that emits the documented format (see *The .nn model
-  format* below). No trainer lives in this repository by design:
-  training is a separate concern of the stack (the orchestrator
-  archives training data through data-base-translator; the component
-  that consumes it to produce `.nn` files is specified there, not
-  here).
+  format* below). A reference trainer is provided as
+  [`scripts/train_nn.py`](scripts/train_nn.py) (with
+  [`scripts/jsonl_to_nn_data.py`](scripts/jsonl_to_nn_data.py) to
+  vectorize text JSONL first) — it trains a small
+  dense sigmoid MLP on JSONL `{"input":…, "output":…}` vectors and
+  writes the `.nn` v2 layout directly (see *Producing a .nn file*
+  below). Training remains a separate concern of the stack: the
+  orchestrator archives training data through data-base-translator.
 
 If the stack is mounted and driven without loading weights, the
 compute claim is limited to "the plumbing works": every translator
@@ -271,6 +294,36 @@ layout on 64-bit little-endian is `sizeof == 32` with `layer_count`
 at 0, `layer_sizes` at 2, `input_size` at 18, `output_size` at 20,
 `reset_potential` at 24.)
 
+### The .nn Model Format (v3 — sparse trillion-parameter models, phase 4)
+
+Version 3 keeps the same magic but declares sparse models: layer
+sizes are 32-bit and the weight matrix is *logical* — only the
+non-zero entries are stored. A topology such as
+`1000,1000000,1000000` declares 1 001 000 000 000 (~10^12, "1000
+milliards") parameters while materializing only `nnz` weights, so a
+trillion-parameter model fits in megabytes of RAM. Version 2 files
+remain loadable; version 1 files are still rejected.
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 4 | magic `0x4E455552` |
+| 4 | 2 | format version, `3` (uint16) |
+| 6 | 40 | `NetworkTopologyV3`: `layer_count` (u8), padding (3), `layer_sizes[8]` (uint32 each, ≤ 1 000 000), `input_size` (u32), `output_size` (u32), `reset_potential` (float32), reserved (4) |
+| 46 | 8 | `total_neurons` (size_t; recomputed and checked) |
+| 54 | 8 | `total_weights` (size_t; logical count, may reach 2^44) |
+| 62 | 8 | `total_biases` (size_t) |
+| 70 | 8 | `nnz` (size_t; materialized non-zero weights, ≤ 16M) |
+| .. | 8*layer_count | `layer_offsets` (size_t each) |
+| .. | 8*(layer_count-1) | `weight_offsets` (size_t each) |
+| .. | 8*layer_count | `bias_offsets` (size_t each) |
+| .. | 12*nnz | `sparse_weights` (`uint64` logical index + `float32` value, sorted by index, in range) |
+| .. | 4*total_neurons | `voltages` (float32 each) |
+| .. | 4*total_biases | `biases` (float32 each) |
+
+Declare one with the `topology-sparse 1000,1000000,1000000 [nnz]`
+command (plain `topology` auto-selects the sparse initializer when a
+layer exceeds 65535 or the dense weight cap is exceeded).
+
 Key rules, enforced by `network_load()`:
 
 - the totals, offsets and sizes in the file are **never trusted**:
@@ -281,6 +334,41 @@ Key rules, enforced by `network_load()`:
   a row-major `layer_sizes[i] * layer_sizes[i-1]` block, immediately
   followed by the next layer's block; the bias vector of layer `i`
   has `layer_sizes[i]` entries.
+
+### Producing a .nn file
+
+`scripts/train_nn.py` (pure Python standard library, no dependencies)
+trains a small dense sigmoid network on vector data and writes a
+loadable `.nn` v2 file:
+
+```bash
+# data.jsonl: one {"input": [..], "output": [..]} per line
+python3 scripts/train_nn.py --data data.jsonl --topology 2,8,1 \
+    --epochs 500 --lr 0.5 --out model.nn
+
+# text data first? convert it to vector JSONL with the companion tool:
+#   input:  {"conversations": [{"from": "human", ...}, {"from": "gpt", ...}]}
+#           or {"question": ..., "answer": ...} or {"text": ...} per line
+#   output: {"input": [..], "output": [..]} per line
+python3 scripts/jsonl_to_nn_data.py --in conversations.jsonl \
+    --out data.jsonl --dim 16 --out-dim 4
+python3 scripts/train_nn.py --data data.jsonl --topology 16,32,4 \
+    --epochs 200 --out model.nn
+
+# in the VM (or on any host), load it into the translator:
+echo 'topology 2,8,1' > /llm1
+echo 'load /path/to/model.nn' > /llm1
+echo 'input 0.9,0.9' > /llm1
+cat /llm1
+```
+
+Without `--topology`, input/output sizes are taken from the first
+record and a single hidden layer is used. The script self-checks by
+parsing the written file back and running one sample through it.
+Note the format is a dense feedforward MLP: a transformer LLM does not
+fit it — use the trainer for small vector models; large models are
+served through the stack's retrieval path (`/db` + `/reply` in
+inference-translator).
 
 ### Example Session
 
