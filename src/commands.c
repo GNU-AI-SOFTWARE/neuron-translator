@@ -51,6 +51,81 @@ int network_command(CompactNeuralNetwork *net, const char *data, size_t length)
             error = parse_input_string(net, argument) ? 0 : EINVAL;
             goto done;
         }
+        /* Brain-inspired dynamics (format v4). */
+        if (!strcmp(p, "tau")) {
+            double v = strtod(argument, NULL);
+            if (!net->initialized || !(v > 0.0) || v > 1e9) {
+                error = EINVAL;
+                goto done;
+            }
+            net->tau = v;
+            error = 0;
+            goto done;
+        }
+        if (!strcmp(p, "dt")) {
+            double v = strtod(argument, NULL);
+            if (!net->initialized || !(v > 0.0) || v > 1e9) {
+                error = EINVAL;
+                goto done;
+            }
+            net->dt = v;
+            error = 0;
+            goto done;
+        }
+        if (!strcmp(p, "mod")) {
+            /* mod 1.0,1.2,0.8 — one gain per layer */
+            if (!net->initialized) { error = EINVAL; goto done; }
+            int i = 0;
+            char *q = argument;
+            while (*q && i < MAX_LAYERS) {
+                while (*q == ' ' || *q == ',') q++;
+                if (!*q) break;
+                char *end;
+                double v = strtod(q, &end);
+                if (end == q || !(v >= 0.0) || v > 100.0) {
+                    error = EINVAL;
+                    goto done;
+                }
+                net->modulation[i++] = (float)v;
+                q = end;
+            }
+            if (i == 0) { error = EINVAL; goto done; }
+            for (; i < MAX_LAYERS; i++)
+                net->modulation[i] = net->modulation[i - 1];
+            error = 0;
+            goto done;
+        }
+        if (!strcmp(p, "energy")) {
+            double v = strtod(argument, NULL);
+            if (!net->initialized || v < 0.0 || v > 1e12) {
+                error = EINVAL;
+                goto done;
+            }
+            net->energy_budget = v;
+            if (net->energy)
+                for (size_t i = 0; i < net->total_neurons; i++)
+                    net->energy[i] = (float)v;
+            error = 0;
+            goto done;
+        }
+        if (!strcmp(p, "mode")) {
+            if (!net->initialized) { error = EINVAL; goto done; }
+            if (!strcmp(argument, "rate")) net->rate_mode = true;
+            else if (!strcmp(argument, "prob")) net->rate_mode = false;
+            else { error = EINVAL; goto done; }
+            error = 0;
+            goto done;
+        }
+        if (!strcmp(p, "fmax")) {
+            double v = strtod(argument, NULL);
+            if (!net->initialized || !(v > 0.0) || v > 1e9) {
+                error = EINVAL;
+                goto done;
+            }
+            net->f_max = v;
+            error = 0;
+            goto done;
+        }
         if (!strcmp(p, "topology") || !strcmp(p, "topology-sparse")) {
             /* Phase 4: 32-bit layer sizes.  "topology" auto-selects the
              * sparse (v3) initializer when a layer exceeds the dense
@@ -70,6 +145,10 @@ int network_command(CompactNeuralNetwork *net, const char *data, size_t length)
                         nnz = (size_t)strtoull(nnz_arg, NULL, 10);
                 }
             }
+            /* "rec A:B" suffix is not part of the layer list */
+            char *rec = strstr(argument, " rec ");
+            if (rec != NULL)
+                *rec = '\0';
             int count = parse_config_string_wide(argument, layers, MAX_LAYERS);
             if (count > 0) {
                 uint64_t total_w = 0;
@@ -90,6 +169,50 @@ int network_command(CompactNeuralNetwork *net, const char *data, size_t length)
                         dense[i] = (uint16_t)layers[i];
                     error = network_init(net, (uint8_t)count, dense) == 0
                         ? 0 : errno;
+                }
+                /* "rec A:B" — top-down recurrence from the layer of size A
+                 * to the layer of size B, one step delayed. */
+                if (error == 0 && rec != NULL) {
+                    {
+                        long sa, sb;
+                        if (sscanf(rec + 5, "%ld:%ld", &sa, &sb) == 2) {
+                            int src = -1, dst = -1;
+                            for (int i = 0; i < count; i++) {
+                                if (src < 0 && (long)layers[i] == sa)
+                                    src = i;
+                                if (dst < 0 && (long)layers[i] == sb)
+                                    dst = i;
+                            }
+                            int target = dst == 0 ? 1 : dst;
+                            if (src > 0 && dst >= 0 && dst < src
+                                && target < count) {
+                                size_t rw = (size_t)layers[target]
+                                          * (size_t)layers[src];
+                                free(net->rec_weights);
+                                net->rec_weights = malloc(rw * sizeof(float));
+                                if (net->rec_weights) {
+                                    net->rec_src = src;
+                                    net->rec_dst = target;
+                                    net->total_rec_weights = rw;
+                                    for (size_t k = 0; k < rw; k++) {
+                                        uint32_t seed =
+                                            (uint32_t)k * 2654435761U;
+                                        float r =
+                                            (float)(seed & 0x007FFFFF)
+                                            / (float)0x007FFFFF;
+                                        net->rec_weights[k] =
+                                            r * 0.2f - 0.1f;
+                                    }
+                                } else {
+                                    error = ENOMEM;
+                                }
+                            } else {
+                                error = EINVAL;   /* bad rec layers */
+                            }
+                        } else {
+                            error = EINVAL;
+                        }
+                    }
                 }
             }
             goto done;
@@ -147,10 +270,20 @@ int network_status(const CompactNeuralNetwork *net, char **text, size_t *length)
         (double)net->topology.reset_potential);
     for (size_t i = 0; i < net_output_size(net); i++)
         ADD("  [%zu]: %.6f\n", i, (double)net->output_buffer[i]);
+    ADD("\nDynamics (v4): tau=%.1f ms, dt=%.1f ms, mode=%s%s, "
+        "last input=%lld.%09lld, energy=%.0f%s\n",
+        net->tau, net->dt, net->rate_mode ? "rate" : "prob",
+        net->rec_src >= 0 ? ", rec top-down" : "",
+        (long long)net->last_input_sec, (long long)net->last_input_nsec,
+        net->energy_budget,
+        net->rec_src >= 0 ? "" : "");
     ADD("\nStatistics:\n  Forward Passes: %zu\n  Neuron Activations: %zu\n\n"
         "Commands (one complete command per write):\n"
-        "  topology 10,20,5\n  topology-sparse 1000000,1000000,1000 [nnz]\n"
+        "  topology 10,20,5 [rec 20:10]\n"
+        "  topology-sparse 1000000,1000000,1000 [nnz]\n"
         "  input v1,...,v%u\n"
+        "  tau 20.0 | dt 1.0 | mod 1.0,1.2,0.8 | energy 100\n"
+        "  mode rate|prob | fmax 100\n"
         "  reset\n  save /path/model.nn\n  load /path/model.nn\n",
         net->forward_pass_count, net->neuron_activations,
         (unsigned)net_input_size(net));

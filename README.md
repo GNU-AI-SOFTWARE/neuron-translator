@@ -29,6 +29,26 @@ cores; they do not validate Mach RPC integration.
 - **Contiguous memory layout**: All data in single block
 - **Low overhead**: Designed for thousands of neurons
 
+### Biological correspondences (format v4, brain-inspired dynamics)
+
+| Biology | Implementation | Command |
+|---|---|---|
+| neuron (soma) | sigmoid unit with hidden state | — |
+| synapse | float32 weight (dense, or sparse entry in v3) | — |
+| membrane time constant | leaky integration `state = (1-dt/tau)*state + Σw·x` | `tau 20.0`, `dt 1.0` |
+| resting potential | `reset_potential` (voltage reset) | `reset` |
+| cortical top-down loops | recurrent weights, one step delayed (`prev_state`) | `topology 10,20,5 rec 20:10` |
+| neuromodulation (dopamine/attention) | per-layer gain on the sigmoid slope | `mod 1.0,1.2,0.8` |
+| fatigue / habituation | per-neuron energy budget, local gain fade | `energy 100` |
+| firing rate coding | output = `f_max · sigmoid(state)` | `mode rate`, `fmax 100` |
+| cortical columns (population vote) | N mounted instances, weighted mean | `scripts/vote.sh "…" N "w…"` |
+| plasticity (learning) | **external trainer only**, emits `.nn` files | `save`/`load` |
+
+Each `input` is timestamped (`last_input`, CLOCK_MONOTONIC, shown in
+status). **Limits of the analogy**: this is a rate-model toy — real
+neurons have ~10 000 synapses each with per-synapse chemistry, spiking
+dynamics, glia, etc.; scale here is thousands of units, not 10^11.
+
 ## Specification Compliance
 
 This implementation complies with:

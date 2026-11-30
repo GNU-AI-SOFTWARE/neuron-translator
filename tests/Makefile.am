@@ -17,7 +17,7 @@ check_PROGRAMS = test_model test_regressions
 
 # neuron.c is the whole compute core; the test drives it directly,
 # the way an external trainer would drive the .nn contract.
-test_model_SOURCES = test_model.c $(top_srcdir)/src/neuron.c
+test_model_SOURCES = test_model.c $(top_srcdir)/src/neuron.c $(top_srcdir)/src/commands.c
 test_model_LDADD = -lm
 test_regressions_SOURCES = test_regressions.c $(top_srcdir)/src/neuron.c \
                           $(top_srcdir)/src/commands.c

@@ -58,6 +58,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <time.h>
 #include <errno.h>
 #include <ctype.h>
 #include <unistd.h>
@@ -190,14 +191,19 @@ static int network_allocate(CompactNeuralNetwork *net,
         net->bias_offsets[i] = net->bias_offsets[i - 1] + layer_sizes[i];
     }
     
-    /* Calculate memory requirements */
+    /* Calculate memory requirements.  Layout (v4):
+     * [voltages][state][energy][weights][biases][input][output][rec] */
     size_t voltages_size = net->total_neurons * sizeof(float);
+    size_t state_size    = net->total_neurons * sizeof(float);
+    size_t prev_state_size = net->total_neurons * sizeof(float);
+    size_t energy_size   = net->total_neurons * sizeof(float);
     size_t weights_size = net->total_weights * sizeof(float);
     size_t biases_size = net->total_biases * sizeof(float);
     size_t input_size = layer_sizes[0] * sizeof(float);
     size_t output_size = layer_sizes[layer_count - 1] * sizeof(float);
     
-    net->memory_block_size = voltages_size + weights_size + biases_size +
+    net->memory_block_size = voltages_size + state_size + prev_state_size +
+                             energy_size + weights_size + biases_size +
                              input_size + output_size;
     
     /* Allocate contiguous memory block */
@@ -211,6 +217,12 @@ static int network_allocate(CompactNeuralNetwork *net,
     char *ptr = net->memory_block;
     net->voltages = (float *)ptr;
     ptr += voltages_size;
+    net->state = (float *)ptr;
+    ptr += state_size;
+    net->prev_state = (float *)ptr;
+    ptr += prev_state_size;
+    net->energy = (float *)ptr;
+    ptr += energy_size;
     net->weights = (float *)ptr;
     ptr += weights_size;
     net->biases = (float *)ptr;
@@ -218,6 +230,10 @@ static int network_allocate(CompactNeuralNetwork *net,
     net->input_buffer = (float *)ptr;
     ptr += input_size;
     net->output_buffer = (float *)ptr;
+    net->rec_weights = NULL;   /* no recurrence declared yet */
+    net->total_rec_weights = 0;
+    net->rec_src = -1;
+    net->rec_dst = -1;
     memset(net->memory_block, 0, net->memory_block_size);
     net->initialized = true;
     return 0;
@@ -252,6 +268,21 @@ int network_init(CompactNeuralNetwork *current, uint8_t layer_count,
         net->biases[i] = 0.0f;
     }
     
+    /* Brain-inspired defaults (v4): leaky state at rest potential,
+     * default time constants, unit modulation, no energy budget,
+     * probability output mode. */
+    net->tau = DEFAULT_TAU;
+    net->dt = DEFAULT_DT;
+    net->last_input_sec = 0;
+    net->last_input_nsec = 0;
+    for (uint8_t i = 0; i < MAX_LAYERS; i++)
+        net->modulation[i] = 1.0f;
+    net->energy_budget = 0.0;      /* 0 = fatigue disabled */
+    net->rate_mode = false;
+    net->f_max = DEFAULT_F_MAX;
+    for (size_t i = 0; i < net->total_neurons; i++)
+        net->state[i] = 0.0f;   /* resting baseline: 1st pass == v2 */
+
     /* Set initialization flag */
     net->initialized = true;
     net->needs_reset = false;
@@ -371,7 +402,10 @@ int network_init_sparse(CompactNeuralNetwork *current, uint8_t layer_count,
     /* Dense state only: voltages, biases, input/output buffers.  The
      * weight matrix stays logical; nnz entries are materialized. */
     const size_t elem = sizeof(float);
-    size_t mem_size = net->total_neurons * elem
+    size_t mem_size = net->total_neurons * elem      /* voltages */
+                    + net->total_neurons * elem      /* state */
+                    + net->total_neurons * elem      /* prev_state */
+                    + net->total_neurons * elem      /* energy */
                     + net->total_biases * elem
                     + (size_t)net->wide_sizes[0] * elem
                     + (size_t)net->wide_sizes[layer_count - 1] * elem;
@@ -393,6 +427,9 @@ int network_init_sparse(CompactNeuralNetwork *current, uint8_t layer_count,
 
     char *ptr = net->memory_block;
     net->voltages = (float *)ptr; ptr += net->total_neurons * elem;
+    net->state    = (float *)ptr; ptr += net->total_neurons * elem;
+    net->prev_state = (float *)ptr; ptr += net->total_neurons * elem;
+    net->energy   = (float *)ptr; ptr += net->total_neurons * elem;
     net->biases  = (float *)ptr; ptr += net->total_biases * elem;
     net->input_buffer  = (float *)ptr; ptr += (size_t)net->wide_sizes[0] * elem;
     net->output_buffer = (float *)ptr;
@@ -412,7 +449,23 @@ int network_init_sparse(CompactNeuralNetwork *current, uint8_t layer_count,
     net->nnz = nnz;
 
     for (size_t i = 0; i < net->total_neurons; i++)
-        net->voltages[i] = net->topology.reset_potential;
+        {
+            net->voltages[i] = net->topology.reset_potential;
+            net->state[i] = 0.0f;
+        }
+    net->tau = DEFAULT_TAU;
+    net->dt = DEFAULT_DT;
+    net->last_input_sec = 0;
+    net->last_input_nsec = 0;
+    for (uint8_t i = 0; i < MAX_LAYERS; i++)
+        net->modulation[i] = 1.0f;
+    net->energy_budget = 0.0;
+    net->rate_mode = false;
+    net->f_max = DEFAULT_F_MAX;
+    net->rec_src = -1;
+    net->rec_dst = -1;
+    net->total_rec_weights = 0;
+    net->rec_weights = NULL;
 
     net->initialized = true;
     net->needs_reset = false;
@@ -441,6 +494,8 @@ void network_free(CompactNeuralNetwork *net)
     }
     free(net->sparse_weights);   /* phase 4: sparse (v3) models */
     net->sparse_weights = NULL;
+    free(net->rec_weights);      /* v4: top-down recurrent weights */
+    net->rec_weights = NULL;
 
     memset(net, 0, sizeof *net);
 }
@@ -450,9 +505,13 @@ void network_reset(CompactNeuralNetwork *net)
 {
     if (!net || !net->initialized) return;
 
-    /* Reset all neuron voltages to resting potential */
+    /* Reset all neuron voltages and leaky states to resting potential */
     for (size_t i = 0; i < net->total_neurons; i++) {
         net->voltages[i] = net->topology.reset_potential;
+        if (net->state)
+            net->state[i] = 0.0f;   /* resting baseline */
+        if (net->energy)
+            net->energy[i] = (float)net->energy_budget;
     }
 
     /* Reset counters */
@@ -467,34 +526,74 @@ void network_reset(CompactNeuralNetwork *net)
 }
 
 
+/* energy_gain — local fatigue gain: 1.0 at full budget, fading to 0
+ * as the neuron's energy is spent (0 budget = fatigue disabled). */
+static double energy_gain(const CompactNeuralNetwork *net, size_t i)
+{
+    if (net->energy_budget <= 0.0 || net->energy == NULL)
+        return 1.0;
+    double g = net->energy[i] / net->energy_budget;
+    return g < 0.0 ? 0.0 : g > 1.0 ? 1.0 : g;
+}
+
+/* energy_spend — each activation costs one unit of energy. */
+static void energy_spend(CompactNeuralNetwork *net, size_t i)
+{
+    if (net->energy_budget <= 0.0 || net->energy == NULL)
+        return;
+    if (net->energy[i] > 0.0f)
+        net->energy[i] -= 1.0f;
+}
+
 void network_forward(CompactNeuralNetwork *net)
 {
     if (!net || !net->initialized || net->topology.layer_count < 2) {
         return;
     }
-    
-    /* Copy input buffer to first layer voltages */
+
+    /* Snapshot the previous step's state: recurrent (top-down) weights
+     * read it, so the loop stays computable in a single sweep. */
+    if (net->state && net->prev_state)
+        memcpy(net->prev_state, net->state,
+               net->total_neurons * sizeof(float));
+
+    /* Copy input buffer to first layer voltages AND leaky state */
     if (net->input_buffer) {
-        memcpy(net->voltages, net->input_buffer,
-               net_input_size(net) * sizeof(float));
+        size_t in = net_input_size(net);
+        memcpy(net->voltages, net->input_buffer, in * sizeof(float));
+        if (net->state)
+            memcpy(net->state, net->input_buffer, in * sizeof(float));
     }
-    
+
+    /* Leaky decay factor: state = (1 - dt/tau) * state + input */
+    double leak = 1.0 - net->dt / net->tau;
+    if (!(leak >= 0.0)) leak = 0.0;          /* tau <= dt: no memory */
+    if (leak > 1.0) leak = 1.0;
+
     /* Process each layer (starting from first hidden layer) */
     for (int layer = 1; layer < net->topology.layer_count; layer++) {
         size_t prev_size = net_layer_size(net, layer - 1);
         size_t curr_size = net_layer_size(net, layer);
         size_t prev_offset = net->layer_offsets[layer - 1];
         size_t curr_offset = net->layer_offsets[layer];
-        
-        /* Offsets are generated at initialization and validated on load. */
         size_t weight_offset = net->weight_offsets[layer - 1];
-        
         size_t bias_offset = net->bias_offsets[layer - 1];
+        /* Per-layer neuromodulation gain (1.0 = off). */
+        double gain = net->modulation[layer];
+        /* Top-down recurrence into this layer, from prev step's state. */
+        const float *rec_src_state = NULL;
+        size_t rec_src_size = 0;
+
+        if (net->rec_src >= 0 && net->rec_dst == layer
+            && net->rec_weights != NULL) {
+            rec_src_state = net->prev_state + net->layer_offsets[net->rec_src];
+            rec_src_size = net_layer_size(net, net->rec_src);
+            /* rec weights are [curr x src], row-major */
+        }
 
         if (net->sparse) {
-            /* Phase 4: the weight matrix is logical (up to 10^12
-             * entries); scatter-add the nnz materialized entries of
-             * this layer into a scratch accumulator, then sigmoid. */
+            /* Sparse (v3) weight matrix: scatter-add the nnz entries of
+             * this layer, then leaky-integrate and squash. */
             double *acc = calloc(curr_size, sizeof(double));
             if (!acc) return;   /* keep previous state on OOM */
             for (size_t n = 0; n < curr_size; n++)
@@ -504,7 +603,7 @@ void network_forward(CompactNeuralNetwork *net)
             for (size_t k = 0; k < net->nnz; k++) {
                 uint64_t idx = net->sparse_weights[k].index;
                 if (idx < lo) continue;
-                if (idx >= hi) break;   /* entries are sorted by index */
+                if (idx >= hi) break;
                 uint64_t rel = idx - lo;
                 size_t n = (size_t)(rel / prev_size);
                 size_t p = (size_t)(rel % prev_size);
@@ -512,48 +611,70 @@ void network_forward(CompactNeuralNetwork *net)
                         * net->sparse_weights[k].value;
             }
             for (size_t n = 0; n < curr_size; n++) {
-                double sum = acc[n];
-                double e = exp(-fabs(sum));
-                net->voltages[curr_offset + n] = (float)(sum >= 0
+                if (rec_src_state != NULL) {
+                    double rs = 0;
+                    for (size_t p = 0; p < rec_src_size; p++)
+                        rs += (double)rec_src_state[p]
+                            * net->rec_weights[n * rec_src_size + p];
+                    acc[n] += rs;
+                }
+                float *st = &net->state[curr_offset + n];
+                *st = (float)(leak * *st + acc[n]);
+                double eg = energy_gain(net, curr_offset + n);
+                double e = exp(-fabs(*st * gain * eg));
+                net->voltages[curr_offset + n] = (float)(*st * gain * eg >= 0
                     ? 1.0 / (1.0 + e) : e / (1.0 + e));
+                energy_spend(net, curr_offset + n);
                 net->neuron_activations++;
             }
             free(acc);
             continue;
         }
 
-        /* Process each neuron in current layer */
+        /* Process each neuron in current layer (dense path) */
         for (size_t n = 0; n < curr_size; n++) {
-            /* Start with bias */
             double sum = net->biases[bias_offset + n];
-            
-            /* Dot product of the previous layer's activations (v) with
-             * this neuron's row of the weight matrix (w): the heart of
-             * the forward pass. */
             float *w = net->weights + weight_offset + n * prev_size;
             float *v = net->voltages + prev_offset;
-            
+
             for (size_t p = 0; p < prev_size; p++) {
                 sum += (double)v[p] * w[p];
             }
-            
-            /* Apply sigmoid activation */
-            /* Double accumulation keeps finite float32 products finite.
-             * Stable sigmoid also avoids exponential overflow. */
-            double e = exp(-fabs(sum));
-            net->voltages[curr_offset + n] = (float)(sum >= 0
+            /* Top-down recurrence, one step delayed. */
+            if (rec_src_state != NULL) {
+                for (size_t p = 0; p < rec_src_size; p++)
+                    sum += (double)rec_src_state[p]
+                         * net->rec_weights[n * rec_src_size + p];
+            }
+            /* Leaky integration into the hidden state. */
+            float *st = &net->state[curr_offset + n];
+            *st = (float)(leak * *st + sum);
+            /* Squash with the layer gain and the local energy gain. */
+            double eg = energy_gain(net, curr_offset + n);
+            double x = *st * gain * eg;
+            double e = exp(-fabs(x));
+            net->voltages[curr_offset + n] = (float)(x >= 0
                 ? 1.0 / (1.0 + e) : e / (1.0 + e));
+            energy_spend(net, curr_offset + n);
             net->neuron_activations++;
         }
     }
-    
-    /* Copy output layer to output buffer */
+
+    /* Copy output layer to output buffer; in rate mode the probability
+     * becomes a firing frequency f = f_max * sigmoid(state). */
     if (net->output_buffer) {
         size_t out_offset = net->layer_offsets[net->topology.layer_count - 1];
-        memcpy(net->output_buffer, net->voltages + out_offset,
-               net_output_size(net) * sizeof(float));
+        size_t n_out = net_output_size(net);
+        if (net->rate_mode) {
+            for (size_t i = 0; i < n_out; i++)
+                net->output_buffer[i] =
+                    (float)(net->f_max * net->voltages[out_offset + i]);
+        } else {
+            memcpy(net->output_buffer, net->voltages + out_offset,
+                   n_out * sizeof(float));
+        }
     }
-    
+
     net->forward_pass_count++;
 }
 
@@ -702,8 +823,15 @@ bool parse_input_string(CompactNeuralNetwork *net,
     
     /* Only execute forward pass if we got all required inputs */
     if (idx == in_size) {
+        struct timespec ts;
+
         memcpy(net->input_buffer, values, idx * sizeof(float));
         free(values);
+        /* Timestamp the input (monotonic clock). */
+        if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+            net->last_input_sec = (int64_t)ts.tv_sec;
+            net->last_input_nsec = (int64_t)ts.tv_nsec;
+        }
         network_forward(net);
         return true;
     }
@@ -732,7 +860,8 @@ static bool network_save_fd(const CompactNeuralNetwork *net, int fd)
 
     /* --- File header: magic number and format version --- */
     uint32_t magic   = NET_FILE_MAGIC;
-    uint16_t version = net->sparse ? NET_FILE_VERSION_SPARSE : NET_FILE_VERSION;
+    uint16_t version = net->sparse ? NET_FILE_VERSION_SPARSE
+                                   : NET_FILE_VERSION_BIO;
     if (fwrite(&magic,   sizeof(magic),   1, fp) != 1) { fclose(fp); return false; }
     if (fwrite(&version, sizeof(version), 1, fp) != 1) { fclose(fp); return false; }
 
@@ -826,7 +955,32 @@ static bool network_save_fd(const CompactNeuralNetwork *net, int fd)
         net->total_biases) {
         fclose(fp); return false;
     }
-    
+
+    /* v4 extra block: brain-inspired dynamic state (appended after the
+     * v2 payload; v2 readers stop at biases, v4 readers get all). */
+    if (fwrite(net->state, sizeof(float), net->total_neurons, fp) !=
+        net->total_neurons ||
+        fwrite(net->energy, sizeof(float), net->total_neurons, fp) !=
+        net->total_neurons ||
+        fwrite(&net->tau, sizeof(double), 1, fp) != 1 ||
+        fwrite(&net->dt, sizeof(double), 1, fp) != 1 ||
+        fwrite(&net->last_input_sec, sizeof(int64_t), 1, fp) != 1 ||
+        fwrite(&net->last_input_nsec, sizeof(int64_t), 1, fp) != 1 ||
+        fwrite(net->modulation, sizeof(float), MAX_LAYERS, fp) != MAX_LAYERS ||
+        fwrite(&net->energy_budget, sizeof(double), 1, fp) != 1 ||
+        fwrite(&net->rate_mode, sizeof(bool), 1, fp) != 1 ||
+        fwrite(&net->f_max, sizeof(double), 1, fp) != 1 ||
+        fwrite(&net->rec_src, sizeof(int32_t), 1, fp) != 1 ||
+        fwrite(&net->rec_dst, sizeof(int32_t), 1, fp) != 1 ||
+        fwrite(&net->total_rec_weights, sizeof(size_t), 1, fp) != 1) {
+        fclose(fp); return false;
+    }
+    if (net->total_rec_weights > 0 &&
+        fwrite(net->rec_weights, sizeof(float), net->total_rec_weights, fp)
+            != net->total_rec_weights) {
+        fclose(fp); return false;
+    }
+
     if (fflush(fp) != 0 || fsync(fileno(fp)) != 0) {
         int error = errno;
         fclose(fp);
@@ -962,7 +1116,11 @@ static bool network_load_v3(CompactNeuralNetwork *net, FILE *fp,
         errno = EOVERFLOW;
         goto fail;
     }
-    size_t mem_size = total_neurons * elem + total_biases * elem
+    size_t mem_size = total_neurons * elem          /* voltages */
+                    + total_neurons * elem          /* state */
+                    + total_neurons * elem          /* prev_state */
+                    + total_neurons * elem          /* energy */
+                    + total_biases * elem
                     + (size_t)topo3.input_size * elem
                     + (size_t)topo3.output_size * elem;
 
@@ -997,6 +1155,9 @@ static bool network_load_v3(CompactNeuralNetwork *net, FILE *fp,
 
     char  *p     = (char *)block;
     float *volt  = (float *)p; p += total_neurons * elem;
+    float *st    = (float *)p; p += total_neurons * elem;
+    float *pst   = (float *)p; p += total_neurons * elem;
+    float *eny   = (float *)p; p += total_neurons * elem;
     float *bs    = (float *)p; p += total_biases  * elem;
     float *inb   = (float *)p; p += (size_t)topo3.input_size  * elem;
     float *outb  = (float *)p;
@@ -1013,6 +1174,11 @@ static bool network_load_v3(CompactNeuralNetwork *net, FILE *fp,
     memcpy(inb, volt, topo3.input_size * elem);
     memcpy(outb, volt + layer_offsets[topo3.layer_count - 1],
            topo3.output_size * elem);
+    for (size_t i = 0; i < total_neurons; i++) {
+        st[i] = 0.0f;
+        pst[i] = 0.0f;
+        eny[i] = 0.0f;
+    }
 
     fclose(fp);
 
@@ -1047,6 +1213,22 @@ static bool network_load_v3(CompactNeuralNetwork *net, FILE *fp,
     net->memory_block      = block;
     net->memory_block_size = mem_size;
     net->voltages          = volt;
+    net->state             = st;
+    net->prev_state        = pst;
+    net->energy            = eny;
+    net->tau               = DEFAULT_TAU;
+    net->dt                = DEFAULT_DT;
+    net->last_input_sec    = 0;
+    net->last_input_nsec   = 0;
+    for (uint8_t i = 0; i < MAX_LAYERS; i++)
+        net->modulation[i] = 1.0f;
+    net->energy_budget     = 0.0;
+    net->rate_mode         = false;
+    net->f_max             = DEFAULT_F_MAX;
+    net->rec_weights       = NULL;
+    net->rec_src           = -1;
+    net->rec_dst           = -1;
+    net->total_rec_weights = 0;
     net->weights           = NULL;
     net->biases            = bs;
     net->input_buffer      = inb;
@@ -1108,7 +1290,7 @@ bool network_load(CompactNeuralNetwork *net, const char *filename)
      * (which assumes ownership of FP on both paths). */
     if (version == NET_FILE_VERSION_SPARSE)
         return network_load_v3(net, fp, &file_stat);
-    if (version != NET_FILE_VERSION) {
+    if (version != NET_FILE_VERSION && version != NET_FILE_VERSION_BIO) {
         errno = EINVAL;
         goto fail;
     }
@@ -1221,7 +1403,10 @@ bool network_load(CompactNeuralNetwork *net, const char *filename)
     }
 
     size_t mem_size =
-        total_neurons * elem +
+        total_neurons * elem +          /* voltages */
+        total_neurons * elem +          /* state */
+        total_neurons * elem +          /* prev_state */
+        total_neurons * elem +          /* energy */
         total_weights * elem +
         total_biases  * elem +
         (size_t)topo.input_size  * elem +
@@ -1231,8 +1416,18 @@ bool network_load(CompactNeuralNetwork *net, const char *filename)
      * fread checks below still handle files changed after this check. */
     off_t position = ftello(fp);
     size_t payload = (total_neurons + total_weights + total_biases) * elem;
+    size_t extra = 0;
+    if (version == NET_FILE_VERSION_BIO) {
+        extra = 2 * total_neurons * elem          /* state + energy */
+              + 4 * sizeof(double)                 /* tau, dt, energy_budget, f_max */
+              + 2 * sizeof(int64_t)                /* last input timestamp */
+              + MAX_LAYERS * sizeof(float)         /* modulation */
+              + sizeof(bool) + sizeof(int32_t) * 2 + sizeof(size_t);
+        /* rec_weights length is only known after reading the header of
+         * the extra block; checked again right after reading it. */
+    }
     if (position < 0 || file_stat.st_size < position ||
-        (uintmax_t)(file_stat.st_size - position) != payload) {
+        (uintmax_t)(file_stat.st_size - position) < payload + extra) {
         errno = EINVAL;
         goto fail;
     }
@@ -1247,6 +1442,9 @@ bool network_load(CompactNeuralNetwork *net, const char *filename)
      * exactly the layout documented in neuron.h. */
     char  *p     = (char *)block;
     float *volt  = (float *)p; p += total_neurons * elem;
+    float *st    = (float *)p; p += total_neurons * elem;
+    float *pst   = (float *)p; p += total_neurons * elem;
+    float *eny   = (float *)p; p += total_neurons * elem;
     float *wts   = (float *)p; p += total_weights * elem;
     float *bs    = (float *)p; p += total_biases  * elem;
     float *inb   = (float *)p; p += (size_t)topo.input_size  * elem;
@@ -1264,13 +1462,79 @@ bool network_load(CompactNeuralNetwork *net, const char *filename)
         if (!isfinite(bs[i])) { errno = EINVAL; goto fail_block; }
 
     /* ---- 7. Reject trailing garbage after the declared data ---- */
-    if (fgetc(fp) != EOF) {
-        errno = EINVAL;
-        goto fail_block;
+    /* v4 extra block: leaky state, energy, time constants, timestamp,
+     * modulation gains, rate mode and recurrent weights. */
+    double tau = DEFAULT_TAU, dt = DEFAULT_DT, energy_budget = 0.0;
+    double f_max = DEFAULT_F_MAX;
+    int64_t li_sec = 0, li_nsec = 0;
+    float modulation[MAX_LAYERS];
+    bool rate_mode = false;
+    int32_t rec_src = -1, rec_dst = -1;
+    size_t total_rec = 0;
+    float *rec_w = NULL;
+
+    for (int i = 0; i < MAX_LAYERS; i++)
+        modulation[i] = 1.0f;
+    if (version == NET_FILE_VERSION_BIO) {
+        if (fread(st, elem, total_neurons, fp) != total_neurons ||
+            fread(eny, elem, total_neurons, fp) != total_neurons ||
+            fread(&tau, sizeof(double), 1, fp) != 1 ||
+            fread(&dt, sizeof(double), 1, fp) != 1 ||
+            fread(&li_sec, sizeof(int64_t), 1, fp) != 1 ||
+            fread(&li_nsec, sizeof(int64_t), 1, fp) != 1 ||
+            fread(modulation, sizeof(float), MAX_LAYERS, fp) != MAX_LAYERS ||
+            fread(&energy_budget, sizeof(double), 1, fp) != 1 ||
+            fread(&rate_mode, sizeof(bool), 1, fp) != 1 ||
+            fread(&f_max, sizeof(double), 1, fp) != 1 ||
+            fread(&rec_src, sizeof(int32_t), 1, fp) != 1 ||
+            fread(&rec_dst, sizeof(int32_t), 1, fp) != 1 ||
+            fread(&total_rec, sizeof(size_t), 1, fp) != 1)
+            goto fail_block;
+        /* validate scalars before trusting them */
+        if (!isfinite(tau) || tau <= 0.0 || !isfinite(dt) || dt <= 0.0 ||
+            !isfinite(energy_budget) || energy_budget < 0.0 ||
+            !isfinite(f_max) || f_max <= 0.0 ||
+            total_rec > NET_MAX_TOTAL_WEIGHTS ||
+            (total_rec > 0 && (rec_src < 0 || rec_dst < 0 ||
+                               rec_src >= topo.layer_count ||
+                               rec_dst >= topo.layer_count)))
+            { errno = EINVAL; goto fail_block; }
+        for (size_t i = 0; i < total_neurons; i++)
+            if (!isfinite(st[i]) || !isfinite(eny[i])) {
+                errno = EINVAL; goto fail_block;
+            }
+        if (total_rec > 0) {
+            rec_w = malloc(total_rec * elem);
+            if (!rec_w) { errno = ENOMEM; goto fail_block; }
+            if (fread(rec_w, elem, total_rec, fp) != total_rec) {
+                free(rec_w); errno = EINVAL; goto fail_block;
+            }
+            for (size_t i = 0; i < total_rec; i++)
+                if (!isfinite(rec_w[i])) {
+                    free(rec_w); errno = EINVAL; goto fail_block;
+                }
+        }
+        /* exact length: no trailing bytes after the v4 block */
+        if (fgetc(fp) != EOF) {
+            free(rec_w);
+            errno = EINVAL;
+            goto fail_block;
+        }
+    } else {
+        /* v2 file: default dynamics, state at rest potential */
+        for (size_t i = 0; i < total_neurons; i++) {
+            st[i] = 0.0f;
+            eny[i] = 0.0f;
+        }
+        if (fgetc(fp) != EOF) {
+            errno = EINVAL;
+            goto fail_block;
+        }
     }
-    if (ferror(fp)) { errno = EIO; goto fail_block; }
+    if (ferror(fp)) { free(rec_w); errno = EIO; goto fail_block; }
     memcpy(inb, volt, topo.input_size * elem);
     memcpy(outb, volt + layer_offsets[topo.layer_count - 1], topo.output_size * elem);
+    memcpy(pst, st, total_neurons * elem);
 
     fclose(fp);
     fp = NULL;
@@ -1291,10 +1555,27 @@ bool network_load(CompactNeuralNetwork *net, const char *filename)
     net->memory_block      = block;
     net->memory_block_size = mem_size;
     net->voltages          = volt;
+    net->state             = st;
+    net->prev_state        = pst;
+    net->energy            = eny;
     net->weights           = wts;
     net->biases            = bs;
     net->input_buffer      = inb;
     net->output_buffer     = outb;
+
+    net->tau               = tau;
+    net->dt                = dt;
+    net->last_input_sec    = li_sec;
+    net->last_input_nsec   = li_nsec;
+    memcpy(net->modulation, modulation, sizeof modulation);
+    net->energy_budget     = energy_budget;
+    net->rate_mode         = rate_mode;
+    net->f_max             = f_max;
+    free(net->rec_weights);
+    net->rec_weights       = rec_w;
+    net->rec_src           = rec_src;
+    net->rec_dst           = rec_dst;
+    net->total_rec_weights = total_rec;
 
     net->initialized        = true;
     net->needs_reset        = false;

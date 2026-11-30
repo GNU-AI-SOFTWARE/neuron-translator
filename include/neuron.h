@@ -45,6 +45,11 @@
  * network_forward().  Files written by version 1 are rejected. */
 #define NET_FILE_MAGIC     0x4E455552u   /* 'N' 'E' 'U' 'R' */
 #define NET_FILE_VERSION   2u
+/* Version 4 (brain-inspired dynamics): adds the leaky hidden state[],
+ * tau/dt time constants, the last-input timestamp, per-layer modulation
+ * gains, the per-neuron energy budget, the rate output mode and the
+ * recurrent weights.  Versions 2 and 3 remain loadable. */
+#define NET_FILE_VERSION_BIO 4u
 /* Version 3 (phase 4): sparse trillion-parameter models.  Layer sizes
  * become 32-bit and the weight matrix is stored as (index, value)
  * pairs, so a topology such as 1000000,1000000,1000 declares 10^12
@@ -91,6 +96,11 @@
 /** Default network topology: input=10, hidden=20, output=5 */
 #define DEFAULT_LAYER_SIZES {10, 20, 5}
 #define DEFAULT_LAYER_COUNT 3
+
+/* --- Brain-inspired dynamics (format v4, all optional at runtime) --- */
+#define DEFAULT_TAU  20.0    /* membrane time constant, ms */
+#define DEFAULT_DT   1.0     /* integration step, ms */
+#define DEFAULT_F_MAX 100.0  /* rate mode: max firing frequency, Hz */
 
 
 /*****************************************************************************
@@ -167,6 +177,27 @@ typedef struct CompactNeuralNetwork {
     uint32_t wide_sizes[MAX_LAYERS];/**< Layer sizes when sparse */
     size_t nnz;                     /**< Materialized non-zero weights */
     SparseWeight *sparse_weights;   /**< nnz entries, sorted by index */
+
+    /* Brain-inspired dynamics (format v4).  All default to the plain
+     * feedforward behavior until the matching command enables them. */
+    float *state;                   /**< Leaky hidden state, one per neuron */
+    float *prev_state;              /**< Previous-step state (recurrence delay) */
+    double tau;                     /**< Membrane time constant (ms) */
+    double dt;                      /**< Integration step (ms) */
+    int64_t last_input_sec;         /**< Timestamp of the last input */
+    int64_t last_input_nsec;
+    float modulation[MAX_LAYERS];   /**< Per-layer gain (neuromodulation) */
+    double energy_budget;           /**< Energy budget per neuron (0=off) */
+    float *energy;                  /**< Remaining energy per neuron */
+    bool rate_mode;                 /**< Output = firing rate instead of prob */
+    double f_max;                   /**< Max firing rate (Hz) in rate mode */
+    /* Recurrent (top-down) connections: rec from layer REC_DST to
+     * layer REC_SRC, applied to the previous step's state, one-step
+     * delayed so a single sweep stays computable. */
+    int rec_src;                    /**< Source layer index, -1 = none */
+    int rec_dst;                    /**< Destination layer index */
+    size_t total_rec_weights;       /**< rec layer size products */
+    float *rec_weights;             /**< Dense recurrent weights */
 } CompactNeuralNetwork;
 
 /* Layer-size / input / output accessors that work for both dense (v2)

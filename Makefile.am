@@ -4,4 +4,4 @@
 SUBDIRS = src tests
 noinst_HEADERS = include/neuron.h include/commands.h include/trivfs-hooks.h \
                  include/debug.h include/hurd-compat.h
-EXTRA_DIST = autogen.sh README.md PLAN.md CHANGES.md ToDo.md SOLUTION.md LICENSE
+EXTRA_DIST = autogen.sh README.md PLAN.md CHANGES.md ToDo.md SOLUTION.md LICENSE scripts/vote.sh
