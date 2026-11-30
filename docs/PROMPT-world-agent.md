@@ -1,10 +1,10 @@
 <!--
-SPDX-License-Identifier: AGPL-3.0-or-later
+SPDX-License-Identifier: GPL-3.0-or-later
 SPDX-FileCopyrightText: 2026 Claire Ivanenka <claire@gnu-ai.org>
 
 This file is part of the Neuron Translator and is free software:
 you can redistribute it and/or modify it under the terms of the GNU
-Affero General Public License as published by the Free Software Foundation,
+General Public License as published by the Free Software Foundation,
 either version 3 of the License, or (at your option) any later version.
 -->
 
@@ -27,6 +27,6 @@ observer, allowlist d'outils, persistance `/db`, tests), est :
   `tests/test_agent_e2e.sh` (VM Hurd), plus la démo
   `scripts/agent-demo.sh`.
 
-Règles de licence communes : code 100 % original (inspiration概念uelle
+Règles de licence communes : code 100 % original (inspiration conceptuelle
 des patterns d'agents de Mistral, **aucune ligne copiée**), en-têtes
-`SPDX-License-Identifier: AGPL-3.0-or-later` sur les fichiers nouveaux.
+`SPDX-License-Identifier: GPL-3.0-or-later` sur les fichiers nouveaux.
