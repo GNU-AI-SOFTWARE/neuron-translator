@@ -8,6 +8,14 @@
 #include <time.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
+
+/* libports can run trivfs callbacks for concurrent client requests on
+ * several threads: serialize the whole command path — the sigmoid
+ * network state AND the llm statics (g_llm/g_last/g_hidden) are
+ * process-global and were corrupted under concurrent load on the Hurd
+ * VM. */
+static pthread_mutex_t cmd_lock = PTHREAD_MUTEX_INITIALIZER;
 
 int network_command(CompactNeuralNetwork *net, const char *data, size_t length)
 {
@@ -17,6 +25,7 @@ int network_command(CompactNeuralNetwork *net, const char *data, size_t length)
     if (memchr(data, '\0', length)) return EINVAL;
     char *command = malloc(length + 1);
     if (!command) return ENOMEM;
+    pthread_mutex_lock(&cmd_lock);
     memcpy(command, data, length);
     command[length] = '\0';
     char *tail = command;
@@ -27,6 +36,7 @@ int network_command(CompactNeuralNetwork *net, const char *data, size_t length)
     while (*p == ' ' || *p == '\t') p++;
     int error = EINVAL;
     if (!*p || strchr(p, '\n') || strchr(p, '\r')) goto done;
+
 
     /* Generative LLM commands are routed to the llm core; they are
      * orthogonal to the sigmoid network commands below. */
@@ -307,6 +317,7 @@ int network_command(CompactNeuralNetwork *net, const char *data, size_t length)
     else
         error = parse_input_string(net, p) ? 0 : EINVAL;
 done:
+    pthread_mutex_unlock(&cmd_lock);
     free(command);
     return error;
 }
