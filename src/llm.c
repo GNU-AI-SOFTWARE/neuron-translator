@@ -52,6 +52,31 @@
 #define B_LN2G  (B_WO + LLM_D_MODEL * LLM_D_MODEL)
 #define B_W1    (B_LN2G + LLM_D_MODEL)          /* [D][FF] */
 #define B_B1    (B_W1 + LLM_D_MODEL * LLM_D_FF) /* [FF] */
+#define B_W2
+/*
+ * ---------------------------------------------------------------------
+ *  NOTE DU DÉVELOPPEUR (style Delannoy)
+ * ---------------------------------------------------------------------
+ *  Rôle de ce fichier : le petit transformer (2 blocs, vocab 8k,
+ *  fenêtre d'entraînement LLM_TRAIN_SEQ = 256) embarqué dans le
+ *  traducteur /llm<N>, avec son cache KV (4k) pour le décodage
+ *  incrémental shardé (phase 1.5 : pipeline parallèle sur /llm1..N).
+ *
+ *  Organisation de la mémoire de travail (scratch) : un seul tableau
+ *  de flottants découpé en offsets (macros OFF_*), dimensionné à
+ *  SEQ = LLM_TRAIN_SEQ lignes — PAS à LLM_MAX_SEQ.  Toute fonction
+ *  qui indexe le scratch doit donc borner ses positions à SEQ.
+ *
+ *  Règles de sûreté (audit) :
+ *    - llm_forward / llm_train / llm_loss rejettent tout id >= LLM_VOCAB
+ *      et bornent n à LLM_TRAIN_SEQ : un id hors vocabulaire serait une
+ *      lecture hors limites de la table d'embeddings ;
+ *    - llm_forward_step_x vérifie pos < LLM_MAX_SEQ et id < LLM_VOCAB ;
+ *    - le sceau SHA-256 d'un .llm v3 est comparé en temps constant
+ *      (diffusion de bits en OU), jamais avec memcmp qui s'arrête au
+ *      premier octet différent.
+ * ---------------------------------------------------------------------
+ */
 #define B_W2    (B_B1 + LLM_D_FF)               /* [FF][D] */
 #define B_B2    (B_W2 + LLM_D_FF * LLM_D_MODEL) /* [D] */
 

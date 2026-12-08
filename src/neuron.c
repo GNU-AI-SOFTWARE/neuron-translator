@@ -10,7 +10,44 @@
  * the Free Software Foundation, either version 3 of the License, or
  * (at your option) any later version.
  */
-  /*
+
+/*
+ * ---------------------------------------------------------------------
+ *  NOTE DU DÉVELOPPEUR (style Delannoy)
+ * ---------------------------------------------------------------------
+ *  Rôle de ce fichier : c'est le CŒUR du traducteur /llm<N>.  On y
+ *  trouve le réseau de neurones sigmoïde compact (une arène mémoire
+ *  unique, alignée 16 octets, où vivent tensions, états, poids et
+ *  tampons d'entrée/sortie) ainsi que la sérialisation binaire .nn.
+ *
+ *  Contrat d'utilisation :
+ *    - un objet CompactNeuralNetwork doit être mis à zéro avant le
+ *      premier emploi (CompactNeuralNetwork net = {0}) ;
+ *    - network_init / network_init_sparse sont transactionnels : en cas
+ *      d'échec, le modèle précédemment chargé reste intact ;
+ *    - network_load remplace le modèle courant de façon atomique et
+ *      libère l'ancien (y compris rec_weights et sparse_weights).
+ *
+ *  Invariants à respecter impérativement :
+ *    - les tampons input_buffer / output_buffer sont dimensionnés à la
+ *      couche la PLUS LARGE du réseau : ainsi, n'importe quelle tranche
+ *      `slice A:B` tient en mémoire sans débordement (phase E3) ;
+ *    - un fichier .nn v4 ne peut déclarer de poids récurrents que si
+ *      total_rec_weights == layer_sizes[dst] * layer_sizes[src], sinon
+ *      la passe avant lirait hors limites ;
+ *    - aucun poids n'est modifié pendant l'inférence : l'apprentissage
+ *      vit dans un composant externe (train-from-db.py) qui émet des
+ *      fichiers .nn.
+ *
+ *  Pièges connus (corrigés après audit) :
+ *    - l'ancien test `slice 1:2` sur une topologie 5,100,5 débordait
+ *      le tampon de sortie : ne JAMAIS réduire la taille des tampons
+ *      I/O à la dernière couche ;
+ *    - le chargeur v3 (sparse) oubliait de libérer rec_weights lors
+ *      d'un remplacement de modèle : toute mutation de modèle passe
+ *      par la libération explicite des deux tableaux de poids.
+ * ---------------------------------------------------------------------
+ */  /*
   * Developer: Alperen ERKAN 2026 <erkan [at] gnu-ai.org>
  */
 /** @file neuron.c

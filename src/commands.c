@@ -1,4 +1,24 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
+/*
+ * ---------------------------------------------------------------------
+ *  NOTE DU DÉVELOPPEUR (style Delannoy)
+ * ---------------------------------------------------------------------
+ *  Rôle de ce fichier : le protocole texte du traducteur.  Chaque
+ *  ligne écrite sur /llm<N> est UNE commande (jamais de NUL, jamais
+ *  de ligne multiple) : topology, input, slice, tau, mod, energy,
+ *  mode, llm ..., etc.  network_command() découpe, valide, exécute.
+ *
+ *  Point d'attention majeur (phase E3, sharding) : la commande
+ *  `slice A:B` doit être validée avec les valeurs DEMANDÉES (A et B),
+ *  pas avec l'état courant — les accesseurs net_slice_* lisent
+ *  l'ancien état.  On vérifie donc que layer(A-1) et layer(B) tiennent
+ *  dans les tampons alloués (couche la plus large, voir neuron.h).
+ *
+ *  L'allocation des poids récurrents (`rec A:B`) est plafonnée à
+ *  NET_MAX_TOTAL_WEIGHTS : un produit layer[dst]*layer[src] non borné
+ *  pouvait autrefois wrappera sur size_t 32 bits (débordement de tas).
+ * ---------------------------------------------------------------------
+ */
 #include "commands.h"
 #include "llm-cmd.h"
 #include <ctype.h>
