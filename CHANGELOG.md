@@ -14,6 +14,8 @@ Format « Keep a Changelog », versionnage sémantique. Le format `.nn`
 est un contrat gelé : toute évolution passe par un bump de version de
 format (v2 → v3 → v4 → v5), jamais silencieuse.
 
+## [0.2.0] — 2026-12-08
+
 ## [0.1.2] — 2026-11-30
 
 ## [Unreleased]
