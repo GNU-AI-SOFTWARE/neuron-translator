@@ -205,11 +205,15 @@ int network_command(CompactNeuralNetwork *net, const char *data, size_t length)
             if (end == colon + 1 || *end) { error = EINVAL; goto done; }
             int lc = net->topology.layer_count;
             if (a < 1 || b < a || b > lc - 1) { error = EINVAL; goto done; }
-            /* The input buffer holds the original input layer (dense:
-             * the widest layer); reject a slice whose input would not
-             * fit (sparse models keep wide_sizes[0]). */
-            if (net_slice_in_size(net) > net_input_size(net)
-                && net->sparse) { error = EINVAL; goto done; }
+            /* Validate the PROSPECTIVE range A:B against the actually
+             * allocated I/O buffers (checked before slice_first/last are
+             * updated, since the accessors read the old range): a slice
+             * wider than its buffer would overflow the arena in
+             * network_forward(). */
+            if (net_layer_size(net, (uint8_t)(a - 1)) > net_input_capacity(net)
+                || net_layer_size(net, (uint8_t)b) > net_output_capacity(net)) {
+                error = EINVAL; goto done;
+            }
             net->slice_first = (uint8_t)a;
             net->slice_last = (uint8_t)b;
             error = 0;
@@ -277,6 +281,10 @@ int network_command(CompactNeuralNetwork *net, const char *data, size_t length)
                                 && target < count) {
                                 size_t rw = (size_t)layers[target]
                                           * (size_t)layers[src];
+                                if (rw > NET_MAX_TOTAL_WEIGHTS
+                                    || rw > SIZE_MAX / sizeof(float)) {
+                                    error = EFBIG;   /* cap the allocation */
+                                } else {
                                 free(net->rec_weights);
                                 net->rec_weights = malloc(rw * sizeof(float));
                                 if (net->rec_weights) {
@@ -294,6 +302,7 @@ int network_command(CompactNeuralNetwork *net, const char *data, size_t length)
                                     }
                                 } else {
                                     error = ENOMEM;
+                                }
                                 }
                             } else {
                                 error = EINVAL;   /* bad rec layers */

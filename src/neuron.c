@@ -207,7 +207,10 @@ static int network_allocate(CompactNeuralNetwork *net,
     for (uint8_t i = 1; i < layer_count; i++)
         if (layer_sizes[i] > max_layer) max_layer = layer_sizes[i];
     size_t input_size = max_layer * sizeof(float);
-    size_t output_size = layer_sizes[layer_count - 1] * sizeof(float);
+    /* Phase E3: the output buffer must also hold the widest layer, so
+     * that a slice A:B can emit any intermediate layer, not just the
+     * final one. */
+    size_t output_size = max_layer * sizeof(float);
     
     net->memory_block_size = voltages_size + state_size + prev_state_size +
                              energy_size + weights_size + biases_size +
@@ -411,13 +414,18 @@ int network_init_sparse(CompactNeuralNetwork *current, uint8_t layer_count,
     /* Dense state only: voltages, biases, input/output buffers.  The
      * weight matrix stays logical; nnz entries are materialized. */
     const size_t elem = sizeof(float);
+    /* Phase E3: both I/O buffers hold the widest layer, so any slice
+     * output fits. */
+    uint32_t max_wide = net->wide_sizes[0];
+    for (uint8_t i = 1; i < layer_count; i++)
+        if (net->wide_sizes[i] > max_wide) max_wide = net->wide_sizes[i];
     size_t mem_size = net->total_neurons * elem      /* voltages */
                     + net->total_neurons * elem      /* state */
                     + net->total_neurons * elem      /* prev_state */
                     + net->total_neurons * elem      /* energy */
                     + net->total_biases * elem
-                    + (size_t)net->wide_sizes[0] * elem
-                    + (size_t)net->wide_sizes[layer_count - 1] * elem;
+                    + (size_t)max_wide * elem        /* input buffer */
+                    + (size_t)max_wide * elem;       /* output buffer */
     if (net->total_neurons > SIZE_MAX / elem ||
         net->total_biases > SIZE_MAX / elem) { errno = EOVERFLOW; return -1; }
 
@@ -440,7 +448,7 @@ int network_init_sparse(CompactNeuralNetwork *current, uint8_t layer_count,
     net->prev_state = (float *)ptr; ptr += net->total_neurons * elem;
     net->energy   = (float *)ptr; ptr += net->total_neurons * elem;
     net->biases  = (float *)ptr; ptr += net->total_biases * elem;
-    net->input_buffer  = (float *)ptr; ptr += (size_t)net->wide_sizes[0] * elem;
+    net->input_buffer  = (float *)ptr; ptr += (size_t)max_wide * elem;
     net->output_buffer = (float *)ptr;
     net->weights = NULL;   /* logical only */
 
@@ -1149,13 +1157,17 @@ static bool network_load_v3(CompactNeuralNetwork *net, FILE *fp,
         errno = EOVERFLOW;
         goto fail;
     }
+    /* Phase E3: both I/O buffers hold the widest layer (any slice fits). */
+    uint32_t max_wide = topo3.layer_sizes[0];
+    for (uint8_t i = 1; i < topo3.layer_count; i++)
+        if (topo3.layer_sizes[i] > max_wide) max_wide = topo3.layer_sizes[i];
     size_t mem_size = total_neurons * elem          /* voltages */
                     + total_neurons * elem          /* state */
                     + total_neurons * elem          /* prev_state */
                     + total_neurons * elem          /* energy */
                     + total_biases * elem
-                    + (size_t)topo3.input_size * elem
-                    + (size_t)topo3.output_size * elem;
+                    + (size_t)max_wide * elem       /* input buffer */
+                    + (size_t)max_wide * elem;      /* output buffer */
 
     off_t position = ftello(fp);
     size_t payload = nnz * sizeof(SparseWeight)
@@ -1192,7 +1204,7 @@ static bool network_load_v3(CompactNeuralNetwork *net, FILE *fp,
     float *pst   = (float *)p; p += total_neurons * elem;
     float *eny   = (float *)p; p += total_neurons * elem;
     float *bs    = (float *)p; p += total_biases  * elem;
-    float *inb   = (float *)p; p += (size_t)topo3.input_size  * elem;
+    float *inb   = (float *)p; p += (size_t)max_wide * elem;
     float *outb  = (float *)p;
 
     if (fread(volt, elem, total_neurons, fp) != total_neurons) goto fail_block;
@@ -1218,6 +1230,9 @@ static bool network_load_v3(CompactNeuralNetwork *net, FILE *fp,
     if (net->initialized && net->memory_block)
         aligned_free(net->memory_block);
     free(net->sparse_weights);
+    net->sparse_weights = NULL;
+    free(net->rec_weights);   /* a previous dense v4 model may have some */
+    net->rec_weights = NULL;
 
     memset(&net->topology, 0, sizeof(net->topology));
     net->topology.layer_count = topo3.layer_count;
@@ -1438,6 +1453,10 @@ bool network_load(CompactNeuralNetwork *net, const char *filename)
         goto fail;
     }
 
+    /* Phase E3: both I/O buffers hold the widest layer (any slice fits). */
+    uint32_t max_layer = topo.layer_sizes[0];
+    for (uint8_t i = 1; i < topo.layer_count; i++)
+        if (topo.layer_sizes[i] > max_layer) max_layer = topo.layer_sizes[i];
     size_t mem_size =
         total_neurons * elem +          /* voltages */
         total_neurons * elem +          /* state */
@@ -1445,8 +1464,8 @@ bool network_load(CompactNeuralNetwork *net, const char *filename)
         total_neurons * elem +          /* energy */
         total_weights * elem +
         total_biases  * elem +
-        (size_t)topo.input_size  * elem +
-        (size_t)topo.output_size * elem;
+        (size_t)max_layer * elem +      /* input buffer */
+        (size_t)max_layer * elem;       /* output buffer */
 
     /* Check the payload length before reserving a potentially large arena.
      * fread checks below still handle files changed after this check. */
@@ -1485,7 +1504,7 @@ bool network_load(CompactNeuralNetwork *net, const char *filename)
     float *eny   = (float *)p; p += total_neurons * elem;
     float *wts   = (float *)p; p += total_weights * elem;
     float *bs    = (float *)p; p += total_biases  * elem;
-    float *inb   = (float *)p; p += (size_t)topo.input_size  * elem;
+    float *inb   = (float *)p; p += (size_t)max_layer * elem;
     float *outb  = (float *)p;
 
     /* ---- 6. Read the data arrays ---- */
@@ -1535,7 +1554,13 @@ bool network_load(CompactNeuralNetwork *net, const char *filename)
             total_rec > NET_MAX_TOTAL_WEIGHTS ||
             (total_rec > 0 && (rec_src < 0 || rec_dst < 0 ||
                                rec_src >= topo.layer_count ||
-                               rec_dst >= topo.layer_count)))
+                               rec_dst >= topo.layer_count ||
+                               /* the forward pass indexes rec_weights with
+                                * [dst_size * src_size], so the file must
+                                * carry exactly that many floats */
+                               (uint64_t)total_rec !=
+                                   (uint64_t)topo.layer_sizes[rec_dst]
+                                   * topo.layer_sizes[rec_src])))
             { errno = EINVAL; goto fail_block; }
         for (size_t i = 0; i < total_neurons; i++)
             if (!isfinite(st[i]) || !isfinite(eny[i])) {
@@ -1604,6 +1629,10 @@ bool network_load(CompactNeuralNetwork *net, const char *filename)
     if (net->initialized && net->memory_block) {
         aligned_free(net->memory_block);
     }
+    free(net->sparse_weights);   /* a previous sparse model may have some */
+    net->sparse_weights = NULL;
+    net->sparse         = false;
+    net->nnz            = 0;
 
     net->topology       = topo;
     net->total_neurons  = total_neurons;

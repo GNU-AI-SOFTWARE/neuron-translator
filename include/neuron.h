@@ -269,6 +269,31 @@ static inline uint32_t net_slice_out_size(const CompactNeuralNetwork *net)
     return net_layer_size(net, net_slice_last(net));
 }
 
+/* Widest layer of the network (works for dense and sparse models). */
+static inline uint32_t net_max_layer_size(const CompactNeuralNetwork *net)
+{
+    uint32_t m = net_layer_size(net, 0);
+    for (uint8_t i = 1; i < net->topology.layer_count; i++) {
+        uint32_t s = net_layer_size(net, i);
+        if (s > m)
+            m = s;
+    }
+    return m;
+}
+
+/* Allocated capacity, in floats, of the I/O buffers inside the arena.
+ * Both buffers are sized to the widest layer, so the output of ANY valid
+ * `slice A:B` fits.  The `slice` command still validates the requested
+ * range against these capacities before activating it. */
+static inline uint32_t net_input_capacity(const CompactNeuralNetwork *net)
+{
+    return net_max_layer_size(net);
+}
+static inline uint32_t net_output_capacity(const CompactNeuralNetwork *net)
+{
+    return net_max_layer_size(net);
+}
+
 
 /*****************************************************************************
  *                                                                           *

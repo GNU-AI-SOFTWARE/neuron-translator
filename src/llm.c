@@ -404,8 +404,12 @@ llm_load_verified(const char *path, LlmModel *out)
         /* verify the SHA-256 seal over header + payload + traininfo */
         uint8_t digest[SHA256_DIGEST_SIZE];
         sha256(buf, off + payload + 32u, digest);
-        if (memcmp(digest, buf + off + payload + 32u, SHA256_DIGEST_SIZE)
-            != 0) {
+        /* constant-time compare: the seal is a MAC-like integrity tag,
+         * early-exit memcmp would leak a matching prefix length */
+        volatile uint8_t seal_diff = 0;
+        for (size_t i = 0; i < SHA256_DIGEST_SIZE; i++)
+            seal_diff |= digest[i] ^ buf[off + payload + 32u + i];
+        if (seal_diff != 0) {
             free(buf); errno = EINVAL; goto fail;   /* checksum mismatch */
         }
         double lr; uint64_t ep; double loss; int64_t at;
@@ -630,6 +634,14 @@ void llm_forward(LlmModel *m, const uint16_t *ids, size_t n)
     const LlmLayout l = llm_layout();
     const float *P = m->params;
 
+    /* The scratch is sized for LLM_TRAIN_SEQ rows and tok_emb for
+     * LLM_VOCAB entries: clamp/reject before any indexing. */
+    if (!m || !m->initialized || !ids) { errno = EINVAL; return; }
+    if (n > LLM_TRAIN_SEQ)
+        n = LLM_TRAIN_SEQ;
+    for (size_t t = 0; t < n; t++)
+        if (ids[t] >= LLM_VOCAB) { errno = EINVAL; return; }
+
     for (size_t t = 0; t < n; t++)
         for (size_t d = 0; d < D; d++)
             X(m, t, d) = P[l.tok_emb + (size_t)ids[t] * D + d]
@@ -732,6 +744,8 @@ double llm_loss(LlmModel *m, const uint16_t *ids, size_t n)
         ids += n - LLM_TRAIN_SEQ;
         n = LLM_TRAIN_SEQ;
     }
+    for (size_t t = 0; t < n; t++)
+        if (ids[t] >= LLM_VOCAB) { errno = EINVAL; return -1.0; }
     llm_forward(m, ids, n);
     return window_loss(m, ids, n);
 }
@@ -768,7 +782,7 @@ void llm_forward_step_x(LlmModel *m, const float *xin, uint16_t id,
     const LlmLayout l = llm_layout();
     const float *P = m->params;
 
-    if (!m || !m->initialized || pos >= LLM_MAX_SEQ)
+    if (!m || !m->initialized || pos >= LLM_MAX_SEQ || id >= LLM_VOCAB)
         return;
     if (pos < m->kv_len)          /* rewriting history: start over */
         m->kv_len = pos;
@@ -1029,6 +1043,8 @@ double llm_train(LlmModel *m, const uint16_t *ids, size_t n,
         errno = EINVAL;
         return -1.0;
     }
+    for (size_t t = 0; t < n; t++)
+        if (ids[t] >= LLM_VOCAB) { errno = EINVAL; return -1.0; }
     double last = -1.0;
     for (size_t s = 0; s < steps; s++) {
         size_t max_off = n > LLM_TRAIN_SEQ ? n - LLM_TRAIN_SEQ : 0;

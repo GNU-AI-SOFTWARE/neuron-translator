@@ -69,6 +69,19 @@ main (void)
            "slice full restores 1:3");
     CHECK (net_slice_out_size (&net) == 3, "slice full output width 3");
 
+    /* Regression (agent review C1/C2): a slice whose output layer is
+     * wider than the final layer used to overflow the output buffer
+     * (topo 5,100,5 + "slice 1:2" wrote 100 floats past a 5-float
+     * buffer).  The I/O buffers are now sized to the widest layer. */
+    CompactNeuralNetwork wide = {0};
+    CHECK (CMD (&wide, "topology 5,100,5") == 0, "topology 5,100,5");
+    CHECK (CMD (&wide, "slice 1:1") == 0, "slice 1:1 on wide mid layer accepted");
+    CHECK (net_slice_out_size (&wide) == 100, "slice 1:1 output width 100");
+    CHECK (CMD (&wide, "input 0.1,0.2,0.3,0.4,0.5") == 0, "wide slice input");
+    CHECK (CMD (&wide, "slice 2:2") == 0, "slice 2:2 accepted");
+    CHECK (net_slice_in_size (&wide) == 100, "slice 2:2 input width 100");
+    network_free (&wide);
+
     network_free (&net);
     network_free (&ref);
     if (failures) {
