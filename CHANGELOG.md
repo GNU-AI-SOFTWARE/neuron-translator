@@ -16,6 +16,12 @@ format (v2 → v3 → v4 → v5), jamais silencieuse.
 
 ## [0.2.0] — 2026-12-08
 
+### Fixed
+- `slice A:B` ne peut plus déborder les buffers I/O (dimensionnés à la couche la plus large) ; validation de la plage demandée
+- fichiers `.nn` v4 : `total_rec_weights` doit égaler `dst*src` (lecture OOB sinon)
+- `llm_forward`/`llm_train`/`llm_loss` rejettent les ids >= LLM_VOCAB et bornent n à LLM_TRAIN_SEQ ; comparaison du sceau SHA-256 en temps constant
+- plafonnement de l'allocation `rec_weights` ; libération des poids au remplacement de modèle
+
 ## [0.1.2] — 2026-11-30
 
 ## [Unreleased]
