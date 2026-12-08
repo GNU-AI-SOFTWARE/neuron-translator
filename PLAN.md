@@ -231,5 +231,5 @@ est au-dessus (orchestrateur, agrégation, votes) suppose que ce
 contrat tient. Il évoluera par versions de format explicites
 (`NET_FILE_VERSION`), jamais par changement silencieux.
 
-Claire Ivanenka — claire@gnu-ai.org
+Claire Marie Coralie Énée — claire@gnu-ai.org
 GNU AI — https://gnu-ai.org
