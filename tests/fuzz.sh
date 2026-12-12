@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Claire Marie Coralie Énée <claire@gnu-ai.org>
+
 #!/bin/sh
 # fuzz.sh — phase E6/D4: mutation fuzz of the .nn loader (fuzz_nn) and
 # the command parser (fuzz_cmd).  Seeds are valid inputs; a python3

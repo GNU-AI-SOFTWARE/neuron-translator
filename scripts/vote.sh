@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Claire Marie Coralie Énée <claire@gnu-ai.org>
+
 #!/bin/sh
 # vote.sh — population vote: send the same input to N mounted neurons
 # (/llm1..N) and aggregate their outputs as a weighted mean (the
