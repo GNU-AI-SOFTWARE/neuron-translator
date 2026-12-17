@@ -52,7 +52,6 @@
 #define B_LN2G  (B_WO + LLM_D_MODEL * LLM_D_MODEL)
 #define B_W1    (B_LN2G + LLM_D_MODEL)          /* [D][FF] */
 #define B_B1    (B_W1 + LLM_D_MODEL * LLM_D_FF) /* [FF] */
-#define B_W2
 /*
  * ---------------------------------------------------------------------
  *  NOTE DU DÉVELOPPEUR (style Delannoy)
