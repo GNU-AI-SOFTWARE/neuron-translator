@@ -21,6 +21,7 @@
  */
 #include "commands.h"
 #include "llm-cmd.h"
+#include "analyze.h"
 #include <ctype.h>
 #include <errno.h>
 #include <stdarg.h>
@@ -67,6 +68,25 @@ int network_command(CompactNeuralNetwork *net, const char *data, size_t length)
         size_t note_len = 0;
         error = llm_node_command(p, &note, &note_len);
         free(note);
+        goto done;
+    }
+
+    /* analyze <texte> : analyse sémantique du prompt (signature d'erreur,
+     * intention, langage, score_boost) servie dans le status — utilisée
+     * pour classer les réponses mieux qu'une réponse générique. */
+    if (!strncmp(p, "analyze ", 8)) {
+        struct neuron_analysis a;
+        if (neuron_analyze(p + 8, &a) != 0) {
+            error = EINVAL;
+            goto done;
+        }
+        char js[512];
+        if (neuron_analysis_json(&a, js, sizeof js) == 0) {
+            error = EMSGSIZE;
+            goto done;
+        }
+        analyze_set_last(js);
+        error = 0;
         goto done;
     }
 
@@ -409,6 +429,9 @@ int network_status(const CompactNeuralNetwork *net, char **text, size_t *length)
     const char *gen = llm_last_output();
     if (gen && *gen)
         ADD("\nLLM generation (last):\n  %s\n", gen);
+    const char *ana = analyze_last_output();
+    if (ana && *ana)
+        ADD("\nAnalysis (last):\n  %s\n", ana);
     /* phase 1.5: pipeline shard outputs, machine-readable for the
      * orchestrator (%.9g round-trips float32 exactly) */
     {
@@ -432,7 +455,8 @@ int network_status(const CompactNeuralNetwork *net, char **text, size_t *length)
         "  slice A:B | slice full  (shard the forward pass, phase E3)\n"
         "  reset\n  save /path/model.nn\n  load /path/model.nn\n"
         "  gen <prompt>\n  llm slice A:B | llm kvreset | llm step <pos> token <id> | llm step <pos> vec ... | llm sample <t> <k> <p> <seed> | llm tok2text i,...\n  genx <temp> <topk> <topp> <max> <seed> <prompt...>\n  bpe <corpus> <n_merges>\n  train /path/corpus.txt\n"
-        "  llm save /path/model.llm\n  llm load /path/model.llm\n",
+        "  llm save /path/model.llm\n  llm load /path/model.llm\n"
+        "  analyze <texte>   (analyse sémantique : intention, erreur, score)\n",
         (unsigned)net_input_size(net));
 #undef ADD
     *text = buffer;
