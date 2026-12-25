@@ -1085,7 +1085,7 @@ bool network_save(const CompactNeuralNetwork *net, const char *filename)
     size_t length = strlen(filename);
     if (length > SIZE_MAX - 12) { errno = ENAMETOOLONG; return false; }
     char *temporary = malloc(length + 12);
-    if (!temporary) return false;
+    if (!temporary) { errno = ENOMEM; return false; }
     snprintf(temporary, length + 12, "%s.tmp.XXXXXX", filename);
     int fd = mkstemp(temporary);
     if (fd < 0) { free(temporary); return false; }

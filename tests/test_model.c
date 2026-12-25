@@ -177,7 +177,7 @@ int main (void)
     /* --- The header really is magic + version ----------------- */
     FILE *fp = fopen (path, "rb");
     unsigned char hdr[8] = { 0 };
-    if (fp == nullptr || fread (hdr, 1, sizeof (hdr), fp) != sizeof (hdr))
+    if (fp == NULL || fread (hdr, 1, sizeof (hdr), fp) != sizeof (hdr))
         {
             perror ("read header");
             return 2;
@@ -193,7 +193,7 @@ int main (void)
 
     /* --- A version-1 file must be rejected -------------------- */
     fp = fopen (path, "r+b");
-    if (fp == nullptr)
+    if (fp == NULL)
         {
             perror ("reopen");
             return 2;

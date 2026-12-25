@@ -324,7 +324,7 @@ trivfs_S_io_write(struct trivfs_protid *cred,
         command++;
         command_length--;
     }
-    if (command_length > 4 && isspace((unsigned char)command[4]) &&
+    if ((command_length == 4 || isspace((unsigned char)command[4])) &&
         (!memcmp(command, "save", 4) || !memcmp(command, "load", 4)) &&
         (!cred->user || (!idvec_contains(cred->user->uids, geteuid()) &&
                          !idvec_contains(cred->user->uids, 0)))) {

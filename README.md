@@ -276,13 +276,19 @@ sigmoid-neuron-translator --gen "bonjour" --train corpus.txt \
     --steps 800 --tokens 24 --temp 0     # temp 0 = argmax
 ```
 
-### The .nn Model Format (v2)
+### The .nn Model Format (v4 — brain-inspired dynamics; backward-compatible with v2)
 
 The format is the contract between this translator and any external
 trainer: anything that writes this layout produces a loadable
 network. The file is the in-memory layout of the running program
 written out field by field, so on a given platform it is fixed and
 exact; the canonical platform is 64-bit little-endian Hurd (x86_64).
+
+The default save format is v4 (BIO), which appends a brain-inspired
+dynamic state block (leaky state, energy, time constants, timestamp,
+modulation gains, rate mode and recurrent weights) after the v2
+payload. v2 readers stop at the biases, v4 readers get the full block.
+v2/v3/v4 files remain loadable; v1 files are rejected.
 
 | Offset | Size | Field |
 |---|---|---|
@@ -325,11 +331,11 @@ remain loadable; version 1 files are still rejected.
 |---|---|---|
 | 0 | 4 | magic `0x4E455552` |
 | 4 | 2 | format version, `3` (uint16) |
-| 6 | 40 | `NetworkTopologyV3`: `layer_count` (u8), padding (3), `layer_sizes[8]` (uint32 each, ≤ 1 000 000), `input_size` (u32), `output_size` (u32), `reset_potential` (float32), reserved (4) |
-| 46 | 8 | `total_neurons` (size_t; recomputed and checked) |
-| 54 | 8 | `total_weights` (size_t; logical count, may reach 2^44) |
-| 62 | 8 | `total_biases` (size_t) |
-| 70 | 8 | `nnz` (size_t; materialized non-zero weights, ≤ 16M) |
+| 6 | 52 | `NetworkTopologyV3`: `layer_count` (u8), padding (3), `layer_sizes[8]` (uint32 each, ≤ 1 000 000), `input_size` (u32), `output_size` (u32), `reset_potential` (float32), reserved (4) |
+| 58 | 8 | `total_neurons` (size_t; recomputed and checked) |
+| 66 | 8 | `total_weights` (size_t; logical count, may reach 2^44) |
+| 74 | 8 | `total_biases` (size_t) |
+| 82 | 8 | `nnz` (size_t; materialized non-zero weights, ≤ 16M) |
 | .. | 8*layer_count | `layer_offsets` (size_t each) |
 | .. | 8*(layer_count-1) | `weight_offsets` (size_t each) |
 | .. | 8*layer_count | `bias_offsets` (size_t each) |

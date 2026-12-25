@@ -836,9 +836,11 @@ void llm_forward_step_x(LlmModel *m, const float *xin, uint16_t id,
         matvec(h1, bp + B_WV, D, D, v);
 
         const float scale = 1.0f / sqrtf((float)LLM_D_HEAD);
-        /* scores for this position: up to LLM_MAX_SEQ entries, kept on
-         * the stack — the training scratch only has LLM_TRAIN_SEQ rows */
-        float attrow[LLM_MAX_SEQ];
+        /* scores for this position: up to LLM_MAX_SEQ entries — heap
+         * allocated to avoid a 16 KB stack frame on constrained
+         * systems (bug 5). */
+        float *attrow = malloc(LLM_MAX_SEQ * sizeof(float));
+        if (!attrow) return;
         for (size_t h = 0; h < LLM_HEADS; h++) {
             for (size_t s = 0; s <= pos; s++) {
                 float dot = 0.0f;
@@ -856,6 +858,7 @@ void llm_forward_step_x(LlmModel *m, const float *xin, uint16_t id,
                 Z(m, b, 0, h * LLM_D_HEAD + d) = s;
             }
         }
+        free(attrow);
         float *aout = &AOUT(m, b, 0, 0);
         matvec(&Z(m, b, 0, 0), bp + B_WO, D, D, aout);
         float *x = &X(m, 0, 0);
@@ -1193,7 +1196,8 @@ size_t llm_generate_ex(LlmModel *m, const char *prompt, char *out,
         errno = EINVAL;
         return 0;
     }
-    uint16_t ctx[LLM_MAX_SEQ];
+    uint16_t *ctx = malloc(LLM_MAX_SEQ * sizeof(uint16_t));
+    if (!ctx) { errno = ENOMEM; return 0; }
     size_t n = prompt ? llm_encode(m, prompt, ctx, LLM_MAX_SEQ) : 0;
     if (n == 0)
         ctx[n++] = LLM_TOK_BOS;
@@ -1222,6 +1226,7 @@ size_t llm_generate_ex(LlmModel *m, const char *prompt, char *out,
         llm_forward_step(m, next, n - 1);
     }
     out[written] = '\0';
+    free(ctx);
     return written;
 }
 
