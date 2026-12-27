@@ -35,6 +35,7 @@
 #include <errno.h>  /* For errno */
 
 #include "neuron.h"
+#include "llm-backend.h"
 #include "llm.h"
 #include "trivfs-hooks.h"  /* Includes all necessary Hurd/Mach declarations */
 #include "debug.h"
@@ -89,6 +90,8 @@ static void print_help(void)
     printf("  --tokens N       tokens to generate (default 48)\n");
     printf("  --temp X         sampling temperature, 0 = argmax (default 0.8)\n");
     printf("  --seed N         PRNG seed for sampling (default 1)\n");
+    printf("  --backend B      compute backend: cpu (default), cuda, hip, sycl\n");
+    printf("                   (or LLM_BACKEND env var)\n");
     printf("\n");
     printf("On GNU/Hurd, mount and drive it through the filesystem:\n");
     printf("  sudo settrans -c /llm /hurd/sigmoid-neuron-translator\n");
@@ -142,7 +145,10 @@ static bool handle_llm_options(int argc, char *argv[])
     long steps = 500, tokens = 48;
     double temp = 0.8;
     unsigned long seed = 1;
+    const char *backend = getenv("LLM_BACKEND");   /* "cpu" (def) | "cuda" | "hip" | "sycl" */
     for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--backend") == 0 && i + 1 < argc)
+            backend = argv[++i];
         if (strcmp(argv[i], "--gen") == 0 && i + 1 < argc)
             gen = argv[++i];
         else if (strcmp(argv[i], "--train") == 0 && i + 1 < argc)
@@ -158,6 +164,34 @@ static bool handle_llm_options(int argc, char *argv[])
     }
     if (!gen)
         return false;
+
+    if (backend && strcmp(backend, "sycl") == 0) {
+        if (llm_set_backend(LLM_BACKEND_SYCL) != 0)
+            fprintf(stderr, "sigmoid-neuron-translator: SYCL backend "
+                    "unavailable (%s), falling back to CPU\n",
+                    strerror(errno));
+        else
+            fprintf(stderr, "sigmoid-neuron-translator: SYCL backend active "
+                    "(%d device(s))\n", llm_sycl_device_count());
+    } else if (backend && strcmp(backend, "hip") == 0) {
+        if (llm_set_backend(LLM_BACKEND_HIP) != 0)
+            fprintf(stderr, "sigmoid-neuron-translator: HIP backend "
+                    "unavailable (%s), falling back to CPU\n",
+                    strerror(errno));
+        else
+            fprintf(stderr, "sigmoid-neuron-translator: HIP backend active "
+                    "(%d device(s))\n", llm_hip_device_count());
+    } else if (backend && strcmp(backend, "cuda") == 0) {
+        if (llm_set_backend(LLM_BACKEND_CUDA) != 0)
+            fprintf(stderr, "sigmoid-neuron-translator: CUDA backend "
+                    "unavailable (%s), falling back to CPU\n",
+                    strerror(errno));
+        else
+            fprintf(stderr, "sigmoid-neuron-translator: CUDA backend active "
+                    "(%d device(s))\n", llm_cuda_device_count());
+    } else {
+        llm_set_backend(LLM_BACKEND_CPU);
+    }
 
     LlmModel model;
     memset(&model, 0, sizeof model);
