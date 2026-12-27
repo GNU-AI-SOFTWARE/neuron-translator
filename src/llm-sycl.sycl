@@ -1,0 +1,129 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* SPDX-FileCopyrightText: 2026 Claire Marie Coralie Énée <claire@gnu-ai.org> */
+/*
+ * llm-sycl.sycl -- SYCL (Intel oneAPI / DPC++) backend for the LLM
+ * forward pass.
+ *
+ * Mirror of llm-cuda.cu / llm-hip.cpp using SYCL USM: same two kernels
+ * (matvec, attention scores).  Compiled with `icpx -fsycl` when
+ * configure runs with --with-sycl.  SYCL is portable: the same code
+ * can target Intel GPUs (Level Zero), or other vendors via OpenCL.
+ */
+#include <sycl/sycl.hpp>
+
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+
+extern "C" {
+
+int llm_sycl_init(void);
+int llm_sycl_devices(void);
+void llm_sycl_matvec(const float *x, const float *W,
+                     size_t din, size_t dout, float *y);
+void llm_sycl_attn_scores(const float *Q, const float *K, float *att,
+                          size_t n, size_t dhead, float scale);
+
+}
+
+static sycl::queue *g_q = nullptr;
+static int g_ndevices = 0;
+
+/* matvec kernel: one work-item per output element o. */
+static void matvec_kernel(sycl::handler &h, const float *x, const float *W,
+                          size_t din, size_t dout, float *y)
+{
+    h.parallel_for(sycl::range<1>(dout), [=](sycl::id<1> oid) {
+        size_t o = oid[0];
+        float s = 0.0f;
+        for (size_t i = 0; i < din; i++)
+            s += x[i] * W[i * dout + o];
+        y[o] = s;
+    });
+}
+
+/* attention scores: one work-item per (t, s) pair. */
+static void attn_kernel(sycl::handler &h, const float *Q, const float *K,
+                        float *att, size_t n, size_t dhead, float scale)
+{
+    size_t total = n * n;
+    h.parallel_for(sycl::range<1>(total), [=](sycl::id<1> idx) {
+        size_t t = idx[0] / n, s = idx[0] % n;
+        float dot = 0.0f;
+        for (size_t d = 0; d < dhead; d++)
+            dot += Q[t * dhead + d] * K[s * dhead + d];
+        att[idx[0]] = dot * scale;
+    });
+}
+
+extern "C" int llm_sycl_init(void)
+{
+    if (g_q)
+        return 0;
+    try {
+        /* Prefer a GPU device; fall back to any device (CPU) so the
+         * count is still meaningful, but report GPU presence via
+         * llm_sycl_devices() only when a GPU was selected. */
+        g_q = new sycl::queue(sycl::gpu_selector_v);
+        g_ndevices = 1;
+    } catch (...) {
+        try {
+            g_q = new sycl::queue(sycl::default_selector_v);
+            g_ndevices = 0;   /* no GPU: available on CPU only */
+        } catch (...) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+extern "C" int llm_sycl_devices(void)
+{
+    if (!g_q)
+        llm_sycl_init();
+    return g_ndevices;
+}
+
+extern "C" void llm_sycl_matvec(const float *x, const float *W,
+                               size_t din, size_t dout, float *y)
+{
+    if (llm_sycl_init() != 0 || !g_q)
+        return;
+    float *dx = sycl::malloc_device<float>(din, *g_q);
+    float *dW = sycl::malloc_device<float>(din * dout, *g_q);
+    float *dy = sycl::malloc_device<float>(dout, *g_q);
+    if (!dx || !dW || !dy)
+        return;
+    g_q->memcpy(dx, x, din * sizeof(float));
+    g_q->memcpy(dW, W, din * dout * sizeof(float));
+    g_q->submit([&](sycl::handler &h) {
+        matvec_kernel(h, dx, dW, din, dout, dy);
+    }).wait();
+    g_q->memcpy(y, dy, dout * sizeof(float)).wait();
+    sycl::free(dx, *g_q);
+    sycl::free(dW, *g_q);
+    sycl::free(dy, *g_q);
+}
+
+extern "C" void llm_sycl_attn_scores(const float *Q, const float *K,
+                                    float *att, size_t n, size_t dhead,
+                                    float scale)
+{
+    if (llm_sycl_init() != 0 || !g_q)
+        return;
+    size_t nqk = n * dhead, na = n * n;
+    float *dQ = sycl::malloc_device<float>(nqk, *g_q);
+    float *dK = sycl::malloc_device<float>(nqk, *g_q);
+    float *dA = sycl::malloc_device<float>(na, *g_q);
+    if (!dQ || !dK || !dA)
+        return;
+    g_q->memcpy(dQ, Q, nqk * sizeof(float));
+    g_q->memcpy(dK, K, nqk * sizeof(float));
+    g_q->submit([&](sycl::handler &h) {
+        attn_kernel(h, dQ, dK, dA, n, dhead, scale);
+    }).wait();
+    g_q->memcpy(att, dA, na * sizeof(float)).wait();
+    sycl::free(dQ, *g_q);
+    sycl::free(dK, *g_q);
+    sycl::free(dA, *g_q);
+}

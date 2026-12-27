@@ -14,6 +14,7 @@ AC_CANONICAL_HOST
 AC_USE_SYSTEM_EXTENSIONS
 
 AC_PROG_CC
+AC_PROG_CXX
 AM_PROG_AR
 AC_PROG_RANLIB
 
@@ -54,6 +55,63 @@ case "$host_os" in
   *)          hurd_system=no ;;
 esac
 AM_CONDITIONAL([ON_HURD], [test "x$hurd_system" = xyes])
+
+# --- Support CUDA (optionnel) ------------------------------------------
+# --with-cuda : compile le backend GPU (src/llm-cuda.cu via nvcc) pour le
+# forward pass du LLM. Sans l'option, le binaire reste 100 % CPU.
+AC_ARG_WITH([cuda],
+  [AS_HELP_STRING([--with-cuda], [build the CUDA GPU backend for the LLM forward pass (needs nvcc)])],
+  [with_cuda=$withval], [with_cuda=no])
+have_cuda=no
+AS_IF([test "x$with_cuda" = xyes],
+  [AC_CHECK_PROGS([NVCC], [nvcc], [none])
+   AS_IF([test "x$NVCC" != xnone],
+     [have_cuda=yes
+      AC_DEFINE([HAVE_CUDA], [1], [CUDA backend compiled in])
+      AC_SUBST([NVCC])
+      AC_SUBST([CUDA_LIBS], ["-lcudart -lcuda"])],
+     [AC_MSG_ERROR([--with-cuda given but nvcc not found])])])
+AM_CONDITIONAL([HAVE_CUDA], [test "x$have_cuda" = xyes])
+
+# --- Support HIP / ROCm (AMD, optionnel) -------------------------------
+# --with-hip : backend GPU AMD via hipcc (ROCm).  Indépendant de CUDA.
+AC_ARG_WITH([hip],
+  [AS_HELP_STRING([--with-hip], [build the HIP/ROCm (AMD) GPU backend for the LLM forward pass (needs hipcc)])],
+  [with_hip=$withval], [with_hip=no])
+have_hip=no
+AS_IF([test "x$with_hip" = xyes],
+  [AC_CHECK_PROGS([HIPCC], [hipcc], [none])
+   AS_IF([test "x$HIPCC" != xnone],
+     [have_hip=yes
+      AC_DEFINE([HAVE_HIP], [1], [HIP/ROCm backend compiled in])
+      AC_SUBST([HIPCC])
+      CXX="$HIPCC"   # the .cpp backend is compiled by hipcc (built-in rule)
+      AC_SUBST([HIP_LIBS], ["-lamdhip64"])],
+     [AC_MSG_ERROR([--with-hip given but hipcc not found])])])
+AM_CONDITIONAL([HAVE_HIP], [test "x$have_hip" = xyes])
+
+# --- Support SYCL / Intel oneAPI DPC++ (optionnel) ----------------------
+# --with-sycl : backend via icpx -fsycl (src/llm-sycl.sycl).  SYCL is
+# portable across Intel GPUs (Level Zero) and, via OpenCL, other vendors.
+AC_ARG_WITH([sycl],
+  [AS_HELP_STRING([--with-sycl], [build the SYCL/oneAPI (Intel DPC++) GPU backend for the LLM forward pass (needs icpx)])],
+  [with_sycl=$withval], [with_sycl=no])
+have_sycl=no
+AS_IF([test "x$with_sycl" = xyes],
+  [AC_PATH_PROGS([SYCLCXX], [icpx icx dpcpp], [none])
+   AS_IF([test "x$SYCLCXX" != xnone],
+     [have_sycl=yes
+      AC_DEFINE([HAVE_SYCL], [1], [SYCL/oneAPI backend compiled in])
+      AC_SUBST([SYCLCXX])
+      AC_SUBST([SYCL_FLAGS], ["-fsycl"])
+      dnl oneAPI runtime libs (libsycl, libOpenCL) live next to the compiler
+      sycl_libdir=`AS_DIRNAME([$SYCLCXX])`/../lib
+      sycl_libdir=`cd "$sycl_libdir" 2>/dev/null && pwd`
+      AS_IF([test -n "$sycl_libdir" && test -d "$sycl_libdir"],
+        [AC_SUBST([SYCL_LIBS], ["-L$sycl_libdir -Wl,-rpath,$sycl_libdir -lsycl -lOpenCL"])],
+        [AC_SUBST([SYCL_LIBS], ["-lsycl -lOpenCL"])])],
+     [AC_MSG_ERROR([--with-sycl given but no SYCL compiler (icpx/icx/dpcpp) found])])])
+AM_CONDITIONAL([HAVE_SYCL], [test "x$have_sycl" = xyes])
 
 AC_CONFIG_FILES([
     Makefile

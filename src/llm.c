@@ -28,6 +28,7 @@
  */
 
 #include "llm.h"
+#include "llm-backend.h"
 #include "sha256.h"
 
 #include <errno.h>
@@ -679,9 +680,9 @@ void llm_forward(LlmModel *m, const uint16_t *ids, size_t n)
             rmsnorm(&X(m, t, 0), bp + B_LN1G, &H1(m, b, t, 0), D);
         }
         for (size_t t = 0; t < n; t++) {
-            matvec(&H1(m, b, t, 0), bp + B_WQ, D, D, &Q(m, b, t, 0));
-            matvec(&H1(m, b, t, 0), bp + B_WK, D, D, &K(m, b, t, 0));
-            matvec(&H1(m, b, t, 0), bp + B_WV, D, D, &V(m, b, t, 0));
+            llm_matvec(&H1(m, b, t, 0), bp + B_WQ, D, D, &Q(m, b, t, 0));
+            llm_matvec(&H1(m, b, t, 0), bp + B_WK, D, D, &K(m, b, t, 0));
+            llm_matvec(&H1(m, b, t, 0), bp + B_WV, D, D, &V(m, b, t, 0));
         }
         const float scale = 1.0f / sqrtf((float)LLM_D_HEAD);
         for (size_t h = 0; h < LLM_HEADS; h++) {
@@ -706,19 +707,19 @@ void llm_forward(LlmModel *m, const uint16_t *ids, size_t n)
                 }
         }
         for (size_t t = 0; t < n; t++) {
-            matvec(&Z(m, b, t, 0), bp + B_WO, D, D, &AOUT(m, b, t, 0));
+            llm_matvec(&Z(m, b, t, 0), bp + B_WO, D, D, &AOUT(m, b, t, 0));
             for (size_t d = 0; d < D; d++) {
                 X(m, t, d) += AOUT(m, b, t, d);
                 HMID(m, b, t, d) = X(m, t, d);
             }
             rmsnorm(&X(m, t, 0), bp + B_LN2G, &H2(m, b, t, 0), D);
-            matvec(&H2(m, b, t, 0), bp + B_W1, D, LLM_D_FF, &FF(m, b, t, 0));
+            llm_matvec(&H2(m, b, t, 0), bp + B_W1, D, LLM_D_FF, &FF(m, b, t, 0));
             for (size_t f = 0; f < LLM_D_FF; f++) {
                 float v = FF(m, b, t, f) + bp[B_B1 + f];
                 FF(m, b, t, f) = v > 0.0f ? v : 0.0f;   /* ReLU */
             }
             float ffo[D];
-            matvec(&FF(m, b, t, 0), bp + B_W2, LLM_D_FF, D, ffo);
+            llm_matvec(&FF(m, b, t, 0), bp + B_W2, LLM_D_FF, D, ffo);
             for (size_t d = 0; d < D; d++)
                 X(m, t, d) += ffo[d] + bp[B_B2 + d];
         }
@@ -831,9 +832,9 @@ void llm_forward_step_x(LlmModel *m, const float *xin, uint16_t id,
         float *q = &Q(m, b, 0, 0);
         float *k = &KVC(m, b, 0, pos, 0);
         float *v = &KVC(m, b, 1, pos, 0);
-        matvec(h1, bp + B_WQ, D, D, q);
-        matvec(h1, bp + B_WK, D, D, k);
-        matvec(h1, bp + B_WV, D, D, v);
+        llm_matvec(h1, bp + B_WQ, D, D, q);
+        llm_matvec(h1, bp + B_WK, D, D, k);
+        llm_matvec(h1, bp + B_WV, D, D, v);
 
         const float scale = 1.0f / sqrtf((float)LLM_D_HEAD);
         /* scores for this position: up to LLM_MAX_SEQ entries — heap
@@ -860,14 +861,14 @@ void llm_forward_step_x(LlmModel *m, const float *xin, uint16_t id,
         }
         free(attrow);
         float *aout = &AOUT(m, b, 0, 0);
-        matvec(&Z(m, b, 0, 0), bp + B_WO, D, D, aout);
+        llm_matvec(&Z(m, b, 0, 0), bp + B_WO, D, D, aout);
         float *x = &X(m, 0, 0);
         for (size_t d = 0; d < D; d++) {
             x[d] += aout[d];
             HMID(m, b, 0, d) = x[d];
         }
         rmsnorm(x, bp + B_LN2G, &H2(m, b, 0, 0), D);
-        matvec(&H2(m, b, 0, 0), bp + B_W1, D, LLM_D_FF, &FF(m, b, 0, 0));
+        llm_matvec(&H2(m, b, 0, 0), bp + B_W1, D, LLM_D_FF, &FF(m, b, 0, 0));
         for (size_t f = 0; f < LLM_D_FF; f++) {
             float vv = FF(m, b, 0, f) + bp[B_B1 + f];
             FF(m, b, 0, f) = vv > 0.0f ? vv : 0.0f;
