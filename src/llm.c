@@ -523,6 +523,17 @@ int llm_bpe_train(const char *text, size_t len,
     if (!text || !a || !b || !n_merges) { errno = EINVAL; return -1; }
     if (max_merges > LLM_BPE_MAX_MERGES)
         max_merges = LLM_BPE_MAX_MERGES;
+    /* DoS guard: the most-frequent-pair scan below is O(len^2) per merge,
+     * so a large corpus with a large merge budget is O(nm * len^2) and
+     * could hang the translator (e.g. a 4 MB corpus with 7933 merges).
+     * Clamp the merge count so the total work stays bounded; ordinary
+     * corpora (KBs, dozens of merges) are unaffected. */
+    if (len > 1 && max_merges > 0) {
+        const double budget = 4.0e9;   /* pair-scan operations, ~seconds */
+        double cap = budget / ((double)len * (double)len);
+        if ((double)max_merges > cap)
+            max_merges = cap >= 1.0 ? (size_t)cap : 0;
+    }
     uint16_t *seq = malloc((len ? len : 1) * sizeof *seq);
     if (!seq) return -1;
     for (size_t i = 0; i < len; i++)
@@ -611,9 +622,14 @@ size_t llm_encode(const LlmModel *m, const char *text,
     return n;
 }
 
-/* Expand one (possibly merge) id into bytes; returns bytes written. */
-static size_t bpe_expand(const LlmModel *m, uint16_t id,
-                         char *out, size_t outsz)
+/* Expand one (possibly merge) id into bytes; returns bytes written.
+ * DEPTH bounds the recursion: a merge table loaded from a hostile .llm
+ * file may be cyclic (e.g. bpe_a[r] == LLM_TOK_FIRST_MERGE + r), which
+ * would otherwise recurse until the stack overflows.  Tables trained
+ * by llm_bpe_train() reference strictly smaller ids, so their expansion
+ * depth is at most n_merges; anything deeper is a cycle and is cut. */
+static size_t bpe_expand_depth(const LlmModel *m, uint16_t id,
+                               char *out, size_t outsz, size_t depth)
 {
     if (id < LLM_TOK_FIRST_MERGE) {
         if (outsz >= 1 && id < 256u) {
@@ -623,12 +639,18 @@ static size_t bpe_expand(const LlmModel *m, uint16_t id,
         return 0;
     }
     size_t r = (size_t)(id - LLM_TOK_FIRST_MERGE);
-    if (r >= m->n_merges) return 0;
+    if (r >= m->n_merges || depth >= m->n_merges) return 0;
     size_t w = 0;
-    w += bpe_expand(m, m->bpe_a[r], out + w, outsz - w);
+    w += bpe_expand_depth(m, m->bpe_a[r], out + w, outsz - w, depth + 1);
     if (w < outsz)
-        w += bpe_expand(m, m->bpe_b[r], out + w, outsz - w);
+        w += bpe_expand_depth(m, m->bpe_b[r], out + w, outsz - w, depth + 1);
     return w;
+}
+
+static size_t bpe_expand(const LlmModel *m, uint16_t id,
+                         char *out, size_t outsz)
+{
+    return bpe_expand_depth(m, id, out, outsz, 0);
 }
 
 size_t llm_decode(const LlmModel *m, const uint16_t *ids, size_t n,

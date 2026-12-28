@@ -657,3 +657,15 @@ This program is distributed in the hope that it will be useful,
 but WITHOUT ANY WARRANTY; without even the implied warranty of
 MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
 ```
+
+## Repository layout
+
+```
+├── src/        translator / module source (C)
+├── tests/      test suite + security tests (run: make check)
+├── docs/       guides and specs
+├── scripts/    helper scripts (install, deploy, ingest, VM)
+├── models/     trained model snapshots (where present)
+├── autogen.sh / configure.ac / Makefile.am   autotools build
+└── README.md SPEC.md PLAN.md CHANGELOG.md    project docs
+```

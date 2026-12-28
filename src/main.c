@@ -165,6 +165,17 @@ static bool handle_llm_options(int argc, char *argv[])
     if (!gen)
         return false;
 
+    /* --steps is a loop count in llm_train(): a negative or huge value
+     * would cast to a near-SIZE_MAX size_t and hang the process. */
+    if (steps < 1)
+        steps = 1;
+    if (steps > 500)               /* cap at the documented default */
+        steps = 500;
+    if (tokens < 0)
+        tokens = 0;
+    if (tokens > (long)LLM_MAX_SEQ)
+        tokens = (long)LLM_MAX_SEQ;
+
     if (backend && strcmp(backend, "sycl") == 0) {
         if (llm_set_backend(LLM_BACKEND_SYCL) != 0)
             fprintf(stderr, "sigmoid-neuron-translator: SYCL backend "

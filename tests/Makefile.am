@@ -30,12 +30,12 @@ endif
 
 # fuzz_nn/fuzz_cmd are fuzz.sh drivers (they need a file argument),
 # not standalone tests — keep them in check_PROGRAMS but out of TESTS
-TESTS = test_cli.sh fuzz.sh test_model test_regressions test_slice test_llm test_backend
+TESTS = test_cli.sh fuzz.sh test_security.sh test_model test_regressions test_slice test_llm test_backend
 
-EXTRA_DIST = test_cli.sh fuzz.sh
+EXTRA_DIST = test_cli.sh fuzz.sh test_security.sh
 
 check_PROGRAMS = test_model test_regressions test_slice fuzz_nn fuzz_cmd fuzz_llm \
-                 test_llm test_backend
+                 sec_probe test_llm test_backend
 
 # neuron.c is the whole compute core; the test drives it directly,
 # the way an external trainer would drive the .nn contract.
@@ -68,6 +68,13 @@ fuzz_cmd_SOURCES = fuzz_cmd.c $(top_srcdir)/src/neuron.c \
                    $(top_srcdir)/src/commands.c \
                    $(top_srcdir)/src/llm.c $(top_srcdir)/src/llm-cmd.c $(top_srcdir)/src/sha256.c $(top_srcdir)/src/llm-backend.c $(top_srcdir)/src/analyze.c
 fuzz_cmd_LDADD = -lm $(BACKEND_LDADD)
+
+# sec_probe is the test_security.sh driver: one hostile input per run,
+# exactly one JSON answer line, exit 0 unless it crashes.
+sec_probe_SOURCES = sec_probe.c $(top_srcdir)/src/neuron.c \
+                    $(top_srcdir)/src/commands.c \
+                    $(top_srcdir)/src/llm.c $(top_srcdir)/src/llm-cmd.c $(top_srcdir)/src/sha256.c $(top_srcdir)/src/llm-backend.c $(top_srcdir)/src/analyze.c
+sec_probe_LDADD = -lm $(BACKEND_LDADD)
 
 # The generative LLM core (llm.c) is pure C23/POSIX + libm as well.
 test_llm_SOURCES = test_llm.c $(top_srcdir)/src/llm.c $(top_srcdir)/src/sha256.c $(top_srcdir)/src/llm-backend.c
