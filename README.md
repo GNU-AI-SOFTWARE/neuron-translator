@@ -323,7 +323,7 @@ Version 3 keeps the same magic but declares sparse models: layer
 sizes are 32-bit and the weight matrix is *logical* — only the
 non-zero entries are stored. A topology such as
 `1000,1000000,1000000` declares 1 001 000 000 000 (~10^12, "1000
-milliards") parameters while materializing only `nnz` weights, so a
+billion") parameters while materializing only `nnz` weights, so a
 trillion-parameter model fits in megabytes of RAM. Version 2 files
 remain loadable; version 1 files are still rejected.
 

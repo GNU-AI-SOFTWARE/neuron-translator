@@ -214,7 +214,7 @@ int main (void)
 
     /* --- Phase 4: sparse trillion-parameter model (.nn v3) ----- */
     /* 1000000,1000000,1000 declares exactly 10^12 logical weights
-     * (1000 milliards de paramètres) with only nnz materialized. */
+     * (1000 billion parameters) with only nnz materialized. */
     {
         uint32_t big[MAX_LAYERS] = { 1000000u, 1000000u, 1000u };
         CompactNeuralNetwork s = {0};

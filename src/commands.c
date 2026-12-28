@@ -1,22 +1,22 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * ---------------------------------------------------------------------
- *  NOTE DU DÉVELOPPEUR (style Delannoy)
+ *  DEVELOPER NOTE (Delannoy style)
  * ---------------------------------------------------------------------
- *  Rôle de ce fichier : le protocole texte du traducteur.  Chaque
- *  ligne écrite sur /llm<N> est UNE commande (jamais de NUL, jamais
- *  de ligne multiple) : topology, input, slice, tau, mod, energy,
- *  mode, llm ..., etc.  network_command() découpe, valide, exécute.
+ *  Role of this file: the translator's text protocol.  Each
+ *  line written to /llm<N> is ONE command (never a NUL, never
+ *  multiple lines): topology, input, slice, tau, mod, energy,
+ *  mode, llm ..., etc.  network_command() splits, validates, executes.
  *
- *  Point d'attention majeur (phase E3, sharding) : la commande
- *  `slice A:B` doit être validée avec les valeurs DEMANDÉES (A et B),
- *  pas avec l'état courant — les accesseurs net_slice_* lisent
- *  l'ancien état.  On vérifie donc que layer(A-1) et layer(B) tiennent
- *  dans les tampons alloués (couche la plus large, voir neuron.h).
+ *  Major point of attention (phase E3, sharding): the
+ *  `slice A:B` command must be validated with the REQUESTED values (A and B),
+ *  not with the current state — the net_slice_* accessors read
+ *  the old state.  We therefore check that layer(A-1) and layer(B) fit
+ *  in the allocated buffers (largest layer, see neuron.h).
  *
- *  L'allocation des poids récurrents (`rec A:B`) est plafonnée à
- *  NET_MAX_TOTAL_WEIGHTS : un produit layer[dst]*layer[src] non borné
- *  pouvait autrefois wrappera sur size_t 32 bits (débordement de tas).
+ *  The recurrent weight allocation (`rec A:B`) is capped at
+ *  NET_MAX_TOTAL_WEIGHTS : an unbounded layer[dst]*layer[src] product
+ *  could once wrap on 32-bit size_t (heap overflow).
  * ---------------------------------------------------------------------
  */
 #include "commands.h"
@@ -71,9 +71,9 @@ int network_command(CompactNeuralNetwork *net, const char *data, size_t length)
         goto done;
     }
 
-    /* analyze <texte> : analyse sémantique du prompt (signature d'erreur,
-     * intention, langage, score_boost) servie dans le status — utilisée
-     * pour classer les réponses mieux qu'une réponse générique. */
+    /* analyze <text>: semantic analysis of the prompt (error signature,
+     * intent, language, score_boost) served in the status — used
+     * to rank answers better than a generic answer. */
     if (!strncmp(p, "analyze ", 8)) {
         struct neuron_analysis a;
         if (neuron_analyze(p + 8, &a) != 0) {

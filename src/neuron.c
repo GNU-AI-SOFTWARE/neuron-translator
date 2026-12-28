@@ -13,39 +13,39 @@
 
 /*
  * ---------------------------------------------------------------------
- *  NOTE DU DÉVELOPPEUR (style Delannoy)
+ *  DEVELOPER NOTE (Delannoy style)
  * ---------------------------------------------------------------------
- *  Rôle de ce fichier : c'est le CŒUR du traducteur /llm<N>.  On y
- *  trouve le réseau de neurones sigmoïde compact (une arène mémoire
- *  unique, alignée 16 octets, où vivent tensions, états, poids et
- *  tampons d'entrée/sortie) ainsi que la sérialisation binaire .nn.
+ *  Role of this file: it is the CORE of the /llm<N> translator. It holds
+ *  the compact sigmoid neural network (a single memory arena,
+ *  16-byte aligned, where voltages, states, weights and
+ *  input/output buffers live) as well as the binary .nn serialization.
  *
- *  Contrat d'utilisation :
- *    - un objet CompactNeuralNetwork doit être mis à zéro avant le
- *      premier emploi (CompactNeuralNetwork net = {0}) ;
- *    - network_init / network_init_sparse sont transactionnels : en cas
- *      d'échec, le modèle précédemment chargé reste intact ;
- *    - network_load remplace le modèle courant de façon atomique et
- *      libère l'ancien (y compris rec_weights et sparse_weights).
+ *  Usage contract:
+ *    - a CompactNeuralNetwork object must be zeroed before the
+ *      first use (CompactNeuralNetwork net = {0}) ;
+ *    - network_init / network_init_sparse are transactional: on
+ *      failure, the previously loaded model remains intact ;
+ *    - network_load atomically replaces the current model and
+ *      frees the old one (including rec_weights and sparse_weights).
  *
- *  Invariants à respecter impérativement :
- *    - les tampons input_buffer / output_buffer sont dimensionnés à la
- *      couche la PLUS LARGE du réseau : ainsi, n'importe quelle tranche
- *      `slice A:B` tient en mémoire sans débordement (phase E3) ;
- *    - un fichier .nn v4 ne peut déclarer de poids récurrents que si
- *      total_rec_weights == layer_sizes[dst] * layer_sizes[src], sinon
- *      la passe avant lirait hors limites ;
- *    - aucun poids n'est modifié pendant l'inférence : l'apprentissage
- *      vit dans un composant externe (train-from-db.py) qui émet des
- *      fichiers .nn.
+ *  Invariants to respect strictly:
+ *    - the input_buffer / output_buffer buffers are sized to the
+ *      LARGEST layer of the network: thus, any `slice A:B` fits
+ *      in memory without overflow (phase E3) ;
+ *    - a .nn v4 file can only declare recurrent weights if
+ *      total_rec_weights == layer_sizes[dst] * layer_sizes[src], otherwise
+ *      the forward pass would read out of bounds ;
+ *    - no weight is modified during inference: learning
+ *      lives in an external component (train-from-db.py) that emits
+ *      .nn files.
  *
- *  Pièges connus (corrigés après audit) :
- *    - l'ancien test `slice 1:2` sur une topologie 5,100,5 débordait
- *      le tampon de sortie : ne JAMAIS réduire la taille des tampons
- *      I/O à la dernière couche ;
- *    - le chargeur v3 (sparse) oubliait de libérer rec_weights lors
- *      d'un remplacement de modèle : toute mutation de modèle passe
- *      par la libération explicite des deux tableaux de poids.
+ *  Known pitfalls (fixed after audit):
+ *    - the old `slice 1:2` test on a 5,100,5 topology overflowed
+ *      the output buffer: NEVER shrink the I/O buffer sizes
+ *      down to the last layer ;
+ *    - the v3 (sparse) loader forgot to free rec_weights when
+ *      replacing a model: any model mutation goes
+ *      through explicit freeing of both weight arrays.
  * ---------------------------------------------------------------------
  */  /*
   * Developer: Alperen ERKAN 2026 <erkan [at] gnu-ai.org>

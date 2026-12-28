@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-/* test_analyze.c — tests unitaires du module d'analyse sémantique. */
+/* test_analyze.c — unit tests for the semantic analysis module. */
 
 #include "analyze.h"
 
@@ -19,7 +19,7 @@ main (void)
   struct neuron_analysis a;
   char js[512];
 
-  /* Cas réel : transcript avec SyntaxError ligne 29 + code python */
+  /* Real case: transcript with SyntaxError line 29 + python code */
   const char *q = "python3 test2.py -> File \"test2.py\", line 29\n"
                   "    return response\nSyntaxError: 'return' outside function\n"
                   "debug la ligne 29";
@@ -35,14 +35,14 @@ main (void)
   CHECK (strstr (js, "\"line\":29") != NULL, "JSON contient la ligne");
   CHECK (strstr (js, "\"score_boost\":16.0") != NULL, "JSON contient le boost");
 
-  /* Cas simple question texte */
+  /* Simple text question */
   CHECK (neuron_analyze ("bonjour, explique la météo", &a) == 0, "analyse question");
   CHECK (strcmp (a.intent, "explain") == 0, "intention=explain");
   CHECK (!a.has_error && a.line == 0, "pas d'erreur ni ligne");
   CHECK (strcmp (a.language, "text") == 0, "langage=text");
   CHECK (a.score_boost == 0.0, "boost nul sans erreur ni code");
 
-  /* Entrées invalides */
+  /* Invalid inputs */
   CHECK (neuron_analyze (NULL, &a) == -1, "NULL refusé");
   CHECK (neuron_analyze ("", &a) == -1, "vide refusé");
 

@@ -55,26 +55,26 @@
 #define B_B1    (B_W1 + LLM_D_MODEL * LLM_D_FF) /* [FF] */
 /*
  * ---------------------------------------------------------------------
- *  NOTE DU DÉVELOPPEUR (style Delannoy)
+ *  DEVELOPER NOTE (Delannoy style)
  * ---------------------------------------------------------------------
- *  Rôle de ce fichier : le petit transformer (2 blocs, vocab 8k,
- *  fenêtre d'entraînement LLM_TRAIN_SEQ = 256) embarqué dans le
- *  traducteur /llm<N>, avec son cache KV (4k) pour le décodage
- *  incrémental shardé (phase 1.5 : pipeline parallèle sur /llm1..N).
+ *  Role of this file: the small transformer (2 blocks, 8k vocab,
+ *  training window LLM_TRAIN_SEQ = 256) embedded in the
+ *  /llm<N> translator, with its KV cache (4k) for sharded
+ *  incremental decoding (phase 1.5: parallel pipeline on /llm1..N).
  *
- *  Organisation de la mémoire de travail (scratch) : un seul tableau
- *  de flottants découpé en offsets (macros OFF_*), dimensionné à
- *  SEQ = LLM_TRAIN_SEQ lignes — PAS à LLM_MAX_SEQ.  Toute fonction
- *  qui indexe le scratch doit donc borner ses positions à SEQ.
+ *  Working memory (scratch) organization: a single
+ *  float array cut into offsets (OFF_* macros), sized at
+ *  SEQ = LLM_TRAIN_SEQ rows — NOT at LLM_MAX_SEQ. Any function
+ *  that indexes the scratch must therefore bound its positions to SEQ.
  *
- *  Règles de sûreté (audit) :
- *    - llm_forward / llm_train / llm_loss rejettent tout id >= LLM_VOCAB
- *      et bornent n à LLM_TRAIN_SEQ : un id hors vocabulaire serait une
- *      lecture hors limites de la table d'embeddings ;
- *    - llm_forward_step_x vérifie pos < LLM_MAX_SEQ et id < LLM_VOCAB ;
- *    - le sceau SHA-256 d'un .llm v3 est comparé en temps constant
- *      (diffusion de bits en OU), jamais avec memcmp qui s'arrête au
- *      premier octet différent.
+ *  Safety rules (audit):
+ *    - llm_forward / llm_train / llm_loss reject any id >= LLM_VOCAB
+ *      and cap n at LLM_TRAIN_SEQ: an out-of-vocabulary id would be an
+ *      out-of-bounds read of the embedding table ;
+ *    - llm_forward_step_x checks pos < LLM_MAX_SEQ and id < LLM_VOCAB ;
+ *    - the SHA-256 seal of a .llm v3 is compared in constant
+ *      time (bit diffusion either way), never with memcmp which stops at
+ *      the first differing byte.
  * ---------------------------------------------------------------------
  */
 #define B_W2    (B_B1 + LLM_D_FF)               /* [FF][D] */
@@ -779,7 +779,7 @@ static uint16_t sample_token(LlmModel *m, double temperature,
                              uint32_t top_k, double top_p, uint32_t *rng);
 
 /* Incremental forward of one token at position pos, using the KV-cache
- * for the anteriores positions: identical math to llm_forward() on the
+ * for the earlier positions: identical math to llm_forward() on the
  * same prefix, but O(pos) instead of O(pos^2), and the 4k context never
  * materializes a full attention matrix.  Result row: scratch row 0. */
 int llm_slice(LlmModel *m, unsigned lo, unsigned hi)

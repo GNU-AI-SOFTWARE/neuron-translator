@@ -95,3 +95,5 @@ test-model.nn
 # fuzz/test debris (mutated "save <name>" commands run with cwd here)
 *.nn
 *.tmp
+__pycache__/
+*.pyc
