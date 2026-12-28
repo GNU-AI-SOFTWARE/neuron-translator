@@ -386,6 +386,11 @@ static int append(char *text, size_t capacity, size_t *length,
 int network_status(const CompactNeuralNetwork *net, char **text, size_t *length)
 {
     if (!net || !net->initialized || !text || !length) return EINVAL;
+    /* The write path (network_command, e.g. "load") frees/reallocates
+     * net->output_buffer and the other fields read below while holding
+     * cmd_lock; take it here too so a concurrent read cannot race a
+     * load (heap-use-after-free). */
+    pthread_mutex_lock(&cmd_lock);
     size_t capacity = 2048 + (size_t)net_output_size(net) * 80;
     char *buffer = malloc(capacity);
     if (!buffer) return ENOMEM;
@@ -461,8 +466,10 @@ int network_status(const CompactNeuralNetwork *net, char **text, size_t *length)
 #undef ADD
     *text = buffer;
     *length = used;
+    pthread_mutex_unlock(&cmd_lock);
     return 0;
 fail:
     free(buffer);
+    pthread_mutex_unlock(&cmd_lock);
     return error;
 }

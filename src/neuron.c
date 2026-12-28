@@ -1562,7 +1562,9 @@ bool network_load(CompactNeuralNetwork *net, const char *filename)
     double f_max = DEFAULT_F_MAX;
     int64_t li_sec = 0, li_nsec = 0;
     float modulation[MAX_LAYERS];
-    bool rate_mode = false;
+    /* read as a raw byte: a hostile file may store any value in the
+     * bool slot, so validate it explicitly instead of trusting _Bool */
+    unsigned char rate_mode = 0;
     int32_t rec_src = -1, rec_dst = -1;
     size_t total_rec = 0;
     float *rec_w = NULL;
@@ -1578,7 +1580,7 @@ bool network_load(CompactNeuralNetwork *net, const char *filename)
             fread(&li_nsec, sizeof(int64_t), 1, fp) != 1 ||
             fread(modulation, sizeof(float), MAX_LAYERS, fp) != MAX_LAYERS ||
             fread(&energy_budget, sizeof(double), 1, fp) != 1 ||
-            fread(&rate_mode, sizeof(bool), 1, fp) != 1 ||
+            fread(&rate_mode, 1, 1, fp) != 1 ||
             fread(&f_max, sizeof(double), 1, fp) != 1 ||
             fread(&rec_src, sizeof(int32_t), 1, fp) != 1 ||
             fread(&rec_dst, sizeof(int32_t), 1, fp) != 1 ||
@@ -1588,6 +1590,7 @@ bool network_load(CompactNeuralNetwork *net, const char *filename)
         if (!isfinite(tau) || tau <= 0.0 || !isfinite(dt) || dt <= 0.0 ||
             !isfinite(energy_budget) || energy_budget < 0.0 ||
             !isfinite(f_max) || f_max <= 0.0 ||
+            rate_mode > 1 ||   /* raw byte from the file: only 0/1 */
             total_rec > NET_MAX_TOTAL_WEIGHTS ||
             (total_rec > 0 && (rec_src < 0 || rec_dst < 0 ||
                                rec_src >= topo.layer_count ||
@@ -1697,7 +1700,7 @@ bool network_load(CompactNeuralNetwork *net, const char *filename)
     net->last_input_nsec   = li_nsec;
     memcpy(net->modulation, modulation, sizeof modulation);
     net->energy_budget     = energy_budget;
-    net->rate_mode         = rate_mode;
+    net->rate_mode         = rate_mode != 0;
     net->f_max             = f_max;
     free(net->rec_weights);
     net->rec_weights       = rec_w;

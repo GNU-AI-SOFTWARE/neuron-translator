@@ -217,9 +217,19 @@ def main():
         if len(x) != in_size or len(y) != out_size:
             sys.exit("inconsistent vector sizes in the data")
     if args.topology:
-        sizes = [int(s) for s in args.topology.split(",")]
+        try:
+            sizes = [int(s) for s in args.topology.split(",")]
+        except ValueError:
+            sys.exit("topology must be comma-separated integers")
     else:
         sizes = [in_size, max(2, in_size + out_size), out_size]
+    # Cap the layer sizes BEFORE allocating weights/training: a hostile
+    # --topology must not drive an unbounded allocation in train().
+    if not 2 <= len(sizes) <= MAX_LAYERS:
+        sys.exit(f"layer_count {len(sizes)} out of range 2..{MAX_LAYERS}")
+    for s in sizes:
+        if s < 1 or s > MAX_NEURONS_PER_LAYER:
+            sys.exit(f"layer size {s} out of range 1..{MAX_NEURONS_PER_LAYER}")
     if sizes[0] != in_size or sizes[-1] != out_size:
         sys.exit(f"topology {sizes} does not match data sizes {in_size}->{out_size}")
 
