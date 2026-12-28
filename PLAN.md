@@ -4,237 +4,238 @@ SPDX-FileCopyrightText: 2026 Claire Marie Coralie Énée <claire@gnu-ai.org>
 -->
 
 
-# Sigmoid Neuron Translator — Projet et feuille de route
+# Sigmoid Neuron Translator — Project and roadmap
 
-> Mise à jour 2026-11 : la version déclarée reste **0.1.0**. Les mentions
-> « v1.0 terminée » ci-dessous décrivent l'ancien bilan, invalidé par la
-> revue de code. Le durcissement corrige les offsets des modèles, les buffers,
-> les commandes et la persistance ; les tests Linux et `distcheck` couvrent
-> ces chemins. Aucune validation QEMU/Hurd n'est effectuée dans cette passe.
-> Le serveur reste mono-thread, avec snapshots par ouverture et état réseau
-> partagé. Le README et CHANGES.md décrivent le contrat actuel.
+> Update 2026-11: the declared version remains **0.1.0**. The
+> "v1.0 done" mentions below describe the old assessment, invalidated by
+> the code review. The hardening fixes the model offsets, the buffers,
+> the commands and the persistence ; the Linux tests and `distcheck`
+> cover these paths. No QEMU/Hurd validation is performed in this
+> pass. The server remains single-threaded, with snapshots per open and
+> shared network state. The README and CHANGES.md describe the current
+> contract.
 
-`neuron-translator` est l'**unité de calcul** de la pile GNU AI pour
-GNU/Hurd : un réseau de neurones sigmoïdes feedforward exposé comme un
-translator Hurd (`trivfs`), piloté uniquement par `read`/`write`
-POSIX. Il est conçu pour de **très grands réseaux** (100 000 neurones
-et plus) avec une empreinte mémoire minimale (stockage `float32`,
-allocation contiguë) et une consommation CPU maîtrisée (zéro
-allocation dans le chemin chaud). Il ne fait ni orchestration, ni
-persistance, ni transport : il transforme une topologie, des poids et
-un vecteur d'entrée en vecteur de sortie, et rien d'autre.
+`neuron-translator` is the **compute unit** of the GNU AI stack for
+GNU/Hurd : a feedforward sigmoid neural network exposed as a Hurd
+translator (`trivfs`), driven only by POSIX `read`/`write`.
+It is designed for **very large networks** (100,000 neurons
+and more) with a minimal memory footprint (`float32` storage,
+contiguous allocation) and controlled CPU consumption (zero
+allocation in the hot path). It does no orchestration, no
+persistence, no transport : it turns a topology, weights and
+an input vector into an output vector, and nothing else.
 
-Licence : GPLv3 ou version ultérieure. Langage : C23, POSIX.1-2008,
-interfaces Hurd (`trivfs`).
+License: GPLv3 or later. Language: C23, POSIX.1-2008,
+Hurd interfaces (`trivfs`).
 
 ---
 
-## 1. Rôle et positionnement
+## 1. Role and positioning
 
-L'esprit Hurd est respecté : chaque responsabilité reste dans un
-translator dédié, le calcul ne fait que **calculer**.
+The Hurd spirit is respected : each responsibility stays in a
+dedicated translator, the compute does only **compute**.
 
-| Composant | Responsabilité | Lien |
+| Component | Responsibility | Link |
 |---|---|---|
-| `neuron-translator` | unité de calcul : réseau sigmoïde feedforward, piloté par POSIX | ce dépôt |
-| `orchestrator-translator` | coordination : scheduler, supervisor, evaluator, aggregator ; monte N instances et agrège leurs votes | gnu-ai/orchestrator-translator |
-| `inference-translator` | interface de dialogue : prompts, éditeur, requêtes structurées, mode distant SSH | gnu-ai/inference-translator |
-| `httpfs-translator` | transport pur HTTP → système de fichiers | gnu-ai/httpfs-translator |
-| `data-base-translator` | persistance PostgreSQL (données d'entraînement, exécutions, résultats) | gnu-ai/data-base-translator |
-| `mistral-vm-debian-hurd` | sandbox CI QEMU headless : construire et tester sur GNU/Hurd réel | gnu-ai/mistral-vm-debian-hurd |
+| `neuron-translator` | compute unit : feedforward sigmoid network, POSIX-driven | this repository |
+| `orchestrator-translator` | coordination : scheduler, supervisor, evaluator, aggregator ; mounts N instances and aggregates their votes | gnu-ai/orchestrator-translator |
+| `inference-translator` | dialogue interface : prompts, editor, structured queries, remote SSH mode | gnu-ai/inference-translator |
+| `httpfs-translator` | pure HTTP → file system transport | gnu-ai/httpfs-translator |
+| `data-base-translator` | PostgreSQL persistence (training data, executions, results) | gnu-ai/data-base-translator |
+| `mistral-vm-debian-hurd` | headless QEMU CI sandbox : build and test on real GNU/Hurd | gnu-ai/mistral-vm-debian-hurd |
 
-### Ce que ce translator garantit aux autres
+### What this translator guarantees to the others
 
-- **Un contrat de commandes gelé** : statut, topologie, entrées,
-  `save`, `load`, `reset`. L'orchestrateur monte autant d'instances
-  qu'il veut par `settrans` et les pilote sans jamais lier ce binaire
-  ni connaître son implémentation.
-- **Reproductibilité** : un montage frais porte des poids
-  pseudo-aléatoires déterministes (formule documentée dans le
-  README) ; mêmes topologie et mêmes poids donnent toujours la même
-  sortie — la pile reste rejouable.
-- **Remplaçabilité** : tout backend de calcul qui respecte le même
-  contrat de commandes peut être monté à la place de celui-ci. Un
-  jour, un backend GPU entrerait comme un composant monté de plus.
+- **A frozen command contract** : status, topology, inputs,
+  `save`, `load`, `reset`. The orchestrator mounts as many instances
+  as it wants via `settrans` and drives them without ever linking this
+  binary or knowing its implementation.
+- **Reproducibility** : a fresh mount carries deterministic
+  pseudo-random weights (formula documented in the
+  README) ; same topology and same weights always give the same
+  output — the stack stays replayable.
+- **Replaceability** : any compute backend that respects the same
+  command contract can be mounted in place of this one. One
+  day, a GPU backend would slot in as just another mounted component.
 
-### Ce qu'il ne fait pas
+### What it does not do
 
-- **Aucun entraînement** : rien dans ce dépôt ne modifie un poids
-  après l'initialisation. Les poids significatifs viennent de
-  fichiers `.nn` chargés par `load`, produits par un entraîneur
-  externe — le format `.nn` (v2) est le contrat que cet entraîneur
-  implémente. L'entraînement est une préoccupation séparée de la
-  pile, pas de ce translator.
-- Pas d'orchestration, pas de requête réseau, pas de persistance :
-  pas de vote, pas de stockage, pas d'acquisition.
+- **No training** : nothing in this repository modifies a weight
+  after initialization. Meaningful weights come from
+  `.nn` files loaded via `load`, produced by an external
+  trainer — the `.nn` format (v2) is the contract that this trainer
+  implements. Training is a concern of the stack, separate from this
+  translator.
+- No orchestration, no network query, no persistence :
+  no voting, no storage, no acquisition.
 
-## 2. Fonctionnalités principales
+## 2. Main features
 
-- **Efficacité mémoire** : stockage `float32` (4 octets au lieu de
-  8), bloc unique contigu pour tout le réseau (arena allocator),
-  structures compactes, alignement 16 octets compatible SIMD,
-  croissance linéaire avec la taille du réseau.
-- **Efficacité CPU** : accès mémoire séquentiels (cache-friendly),
-  branchements minimaux et prévisibles dans les boucles chaudes,
-  fonctions critiques inlinées, zéro allocation à l'exécution
-  après l'initialisation.
-- **Pilotage POSIX complet** :
-  - lecture du statut du réseau et de la sortie courante par un
-    simple `read` sur le point de montage ;
-  - configuration de la topologie (`echo '3,5,2' > /llm`, couches
-    séparées par virgules ou espaces) ;
-  - fourniture des entrées (le nombre de valeurs doit correspondre
-    exactement à la taille de la couche d'entrée) ;
-  - `save <fichier>` / `load <fichier>` : sérialisation du réseau
-    (topologie + poids) au format `.nn` ;
-  - `reset` : ré-amorçage de l'état volatile (voltages, compteurs)
-    sans toucher aux poids.
-- **Modèle** : activation sigmoïde f(x) = 1 / (1 + exp(-x)), réseau
-  feedforward entrée → couches cachées → sortie.
+- **Memory efficiency** : `float32` storage (4 bytes instead of
+  8), a single contiguous block for the whole network (arena allocator),
+  compact structures, 16-byte alignment SIMD-compatible,
+  linear growth with network size.
+- **CPU efficiency** : sequential memory access (cache-friendly),
+  minimal and predictable branches in the hot loops,
+  critical functions inlined, zero allocation at run time
+  after initialization.
+- **Full POSIX driving** :
+  - reading the network status and the current output with a
+    simple `read` on the mount point ;
+  - topology configuration (`echo '3,5,2' > /llm`, layers
+    separated by commas or spaces) ;
+  - providing inputs (the number of values must match
+    exactly the size of the input layer) ;
+  - `save <file>` / `load <file>` : network serialization
+    (topology + weights) in the `.nn` format ;
+  - `reset` : re-seeding of the volatile state (voltages, counters)
+    without touching the weights.
+- **Model** : sigmoid activation f(x) = 1 / (1 + exp(-x)), network
+  feedforward input → hidden layers → output.
 
-## 3. Architecture et flux de données
+## 3. Architecture and data flow
 
-Le translator est monté par `settrans` sur un nœud du système de
-fichiers (les exemples du README utilisent `/llm`). Tout passe par ce
-nœud : il n'y a pas de client dédié, pas de socket, pas de
-bibliothèque partagée.
+The translator is mounted by `settrans` on a file system node (the
+README examples use `/llm`). Everything goes through this
+node : there is no dedicated client, no socket, no shared
+library.
 
-### Flux nominal d'une inférence
+### Nominal flow of an inference
 
-1. `settrans /llm …` : montage, `network_init()` alloue l'arena
-   unique et amorce les poids (valeur pseudo-aléatoire déterministe
-   dans [-0.2, 0.2] — placeholder de câblage, voir *Scope* dans le
+1. `settrans /llm …` : mount, `network_init()` allocates the single
+   arena and seeds the weights (deterministic pseudo-random value
+   in [-0.2, 0.2] — wiring placeholder, see *Scope* in the
    README).
-2. `write` d'une topologie : réallocation de l'arena à la nouvelle
-   géométrie.
-3. `write` des entrées : forward pass (`network_forward()`) sans
-   allocation ; la sortie devient lisible par `read`.
-4. `load model.nn` (optionnel) : remplace les poids par ceux d'un
-   réseau entraîné — sans ce chargement, les sorties sont du bruit
-   reproductible : la plomberie fonctionne, les nombres ne
-   signifient rien.
-5. `save result.nn` : rediffusion du réseau courant vers un autre
-   montage, même sur une autre machine de la pile.
+2. `write` of a topology : reallocation of the arena to the new
+   geometry.
+3. `write` of the inputs : forward pass (`network_forward()`) without
+   allocation ; the output becomes readable via `read`.
+4. `load model.nn` (optional) : replaces the weights with those of a
+   trained network — without this loading, the outputs are
+   reproducible noise : the plumbing works, the numbers
+   mean nothing.
+5. `save result.nn` : broadcast of the current network to another
+   mount, possibly on another machine of the stack.
 
-Dans la pile complète, l'orchestrateur répète ce schéma sur
-`/llm1..N` et agrège les votes ; data-base-translator archive ce qui
-a été calculé, rejouable à l'identique plus tard.
+In the full stack, the orchestrator repeats this pattern on
+`/llm1..N` and aggregates the votes ; data-base-translator archives what
+was computed, replayable identically later.
 
-## 4. Décisions de conception
+## 4. Design decisions
 
-### Un moteur d'inférence, pas un entraîneur
+### An inference engine, not a trainer
 
-Un montage frais vote sur du bruit tant qu'aucun fichier `.nn`
-n'est chargé — et c'est assumé : ce qui est éprouvé, c'est la
-plomberie (isolation de pannes, auditabilité, composition,
-rejouabilité des mêmes nombres). L'entraînement vit ailleurs dans
-la pile ; ce dépôt ne spécifie que le contrat de format par lequel
-des poids entraînés entrent.
+A fresh mount votes on noise as long as no `.nn` file
+is loaded — and that is accepted : what is proven is the
+plumbing (fault isolation, auditability, composability,
+replayability of the same numbers). Training lives elsewhere in the
+stack ; this repository only specifies the format contract through which
+trained weights enter.
 
-### `float32` et arena contiguë
+### `float32` and contiguous arena
 
-Un seul bloc mémoire pour tout le réseau, aligné 16 octets :
-localité cache, SIMD possible, zéro fragmentation, croissance
-linéaire. Le forward pass n'alloue rien : ce qui est mesuré au
-montage est ce qui est consommé à l'exécution.
+A single memory block for the whole network, 16-byte aligned :
+cache locality, possible SIMD, zero fragmentation, linear
+growth. The forward pass allocates nothing : what is measured at
+mount time is what is consumed at run time.
 
-### Format `.nn` v2 : contrat gelé
+### `.nn` v2 format : frozen contract
 
-`NET_FILE_VERSION` vaut 2 ; la topologie sérialisée a changé avec
-la suppression des paramètres spiking et les fichiers v1 sont
-rejetés par `network_load()`. Le format est documenté champ par
-champ dans le README : c'est le seul point d'entrée d'un entraîneur
-externe, il ne changera pas silencieusement.
+`NET_FILE_VERSION` is 2 ; the serialized topology changed with
+the removal of the spiking parameters and v1 files are
+rejected by `network_load()`. The format is documented field by
+field in the README : it is the only entry point for an external
+trainer, it will not change silently.
 
-### Paramètres spiking supprimés
+### Spiking parameters removed
 
-Les champs `threshold`, `leak_rate` et `refractory_length` étaient
-positionnés et affichés mais jamais lus : `network_forward()` a
-toujours été un feedforward sigmoïde pur. Ils ont été retirés de
-`NetworkTopology`, de `network_init()` et de la vue de statut
-(voir `CHANGES.md`, 2026-10) : pas de code mort, pas de promesse de
-README non tenue.
+The `threshold`, `leak_rate` and `refractory_length` fields were
+set and displayed but never read : `network_forward()` has
+always been a pure sigmoid feedforward. They were removed from
+`NetworkTopology`, from `network_init()` and from the status
+view (see `CHANGES.md`, 2026-10) : no dead code, no README
+promise left unkept.
 
-### Multitâche et multi-utilisateurs
+### Multitasking and multi-user
 
-Le translator sert plusieurs appelants et plusieurs utilisateurs
-simultanément : écritures sérialisées proprement, état de lecture
-propre à chaque lecteur, aucun état global non protégé.
+The translator serves several callers and several users
+simultaneously : writes properly serialized, read state
+private to each reader, no unprotected global state.
 
 ## 5. Phases
 
-### Phase 0 — Spécification et contrats (terminée)
+### Phase 0 — Specification and contracts (done)
 
-Périmètre gelé : commandes POSIX, format `.nn`, garantie
-zéro-allocation. Le README fait foi.
+Frozen scope : POSIX commands, `.nn` format,
+zero-allocation guarantee. The README is authoritative.
 
-### Phase 1 — MVP : translator + forward pass (terminée)
+### Phase 1 — MVP : translator + forward pass (done)
 
-`trivfs` monté par `settrans`, arena `float32`, forward pass
-optimisé, statut lisible, entrées/sorties par `write`/`read`.
+`trivfs` mounted by `settrans`, `float32` arena, optimized forward pass,
+readable status, inputs/outputs via `write`/`read`.
 
-### Phase 2 — Commandes et sérialisation (terminée)
+### Phase 2 — Commands and serialization (done)
 
-`save`/`load`/`reset`, format `.nn` v2, rejet explicite des
-fichiers v1, tests de persistance (fichier tronqué, magie
-corrompue, octets traînants).
+`save`/`load`/`reset`, `.nn` v2 format, explicit rejection of
+v1 files, persistence tests (truncated file, corrupted
+magic, trailing bytes).
 
-### Phase 5 — Modèles sparsiques 10^12 paramètres, format `.nn` v3 (livrée)
+### Phase 5 — Sparse models with 10^12 parameters, `.nn` v3 format (delivered)
 
-Tailles de couche 32 bits, matrice de poids logique : seules les
-`nnz` entrées non nulles sont matérialisées. `topology-sparse
-1000,1000000,1000000` déclare 1 001 000 000 000 paramètres (~10^12)
-pour ~19 Mo de RAM. `save`/`load` v3, `load` v2 toujours accepté,
-v1 rejeté. Tests : init/forward/save/load v3 + refus des plafonds
-(`make check` 3/3 hôte et VM Hurd).
+32-bit layer sizes, logical weight matrix : only the
+`nnz` non-zero entries are materialized. `topology-sparse
+1000,1000000,1000000` declares 1,001,000,000,000 parameters (~10^12)
+for ~19 Mo of RAM. `save`/`load` v3, `load` v2 still accepted,
+v1 rejected. Tests : init/forward/save/load v3 + ceiling refusals
+(`make check` 3/3 host and Hurd VM).
 
-### Phase 3 — Durcissement, tests, v1.0 (terminée)
+### Phase 3 — Hardening, tests, v1.0 (done)
 
-Harnais maison minimal (macros `CHECK`, compteurs, zéro framework
-externe, `make check`), portage C23/POSIX.1-2008 vérifié, build et
-tests de bout en bout dans le sandbox QEMU de
+Minimal homemade harness (`CHECK` macros, counters, zero external
+framework, `make check`), C23/POSIX.1-2008 portability verified, build and
+end-to-end tests in the QEMU sandbox of
 [mistral-vm-debian-hurd](https://github.com/gnu-ai/mistral-vm-debian-hurd).
 
-### Phase 4 — Le neurone comme LLM : réponses textuelles ancrées (en cours)
+### Phase 4 — The neuron as an LLM : grounded textual answers (in progress)
 
-- Entrée textuelle : la même vectorisation `inf_text_to_vector`
-  qu'`inference-translator` est écrivable dans `/llm<N>/input` ; la
-  section `Output:` lue en retour est la réponse du LLM, décodable par
+- Text input : the same `inf_text_to_vector` vectorization as
+  `inference-translator` is writable into `/llm<N>/input` ; the
+  `Output:` section read back is the LLM's answer, decodable by
   `inf_vector_to_text`.
-- Modèle appris : `.nn` v2 entraîné depuis `/db/training_data`
-  (`scripts/train-from-db.py` d'`inference-translator`, backprop sur
-  les paires question→réponse), chargé par
-  `echo 'load model.nn' | tee /llm1` ; chaque version du modèle est
-  historisée côté orchestrateur (table `models`).
-- **Livrable** : neurone répondant en texte à un prompt, modèle `.nn`
-  versionné.
-- **Acceptation** : dans la VM Hurd, `/reply <question>` du client
-  `inference` reçoit la sortie du neurone, ancrée sur `/db`
-  (`sources` citant `source_url` + checksum).
-- **Dépend de** : v1.0 (terminée) + data-base phase 3 (`training_data`
-  servie) + inference phases 9–10.
+- Learned model : `.nn` v2 trained from `/db/training_data`
+  (`scripts/train-from-db.py` of `inference-translator`, backprop on
+  question→answer pairs), loaded via
+  `echo 'load model.nn' | tee /llm1` ; each model version is
+  versioned on the orchestrator side (table `models`).
+- **Deliverable** : neuron answering in text to a prompt, versioned `.nn`
+  model.
+- **Acceptance** : in the Hurd VM, `/reply <question>` from the
+  `inference` client receives the neuron's output, grounded on `/db`
+  (`sources` citing `source_url` + checksum).
+- **Depends on** : v1.0 (done) + data-base phase 3 (`training_data`
+  served) + inference phases 9–10.
 
-État courant (octobre 2026) : **v1.0, terminé** — `src` + `tests`.
-Ce dépôt n'a plus de chantier ouvert : il sert de contrat de calcul
-stable au reste de la pile ; la suite (plus gros modèles, GPU) se
-joue côté système (voir le `WIP.md` de
+Current state (October 2026) : **v1.0, done** — `src` + `tests`.
+This repository has no open work item anymore : it serves as a stable
+compute contract for the rest of the stack ; what comes next (bigger
+models, GPU) happens on the system side (see the `WIP.md` of
 [gnu-ai/hurd](https://github.com/gnu-ai/hurd)).
 
-## 6. Jalons synthétiques
+## 6. Synthetic milestones
 
-| Phase | Contenu | Dépend de | État |
+| Phase | Content | Depends on | State |
 |---|---|---|---|
-| 0 | Spécification, contrats, format `.nn` | — | terminée |
-| 1 | MVP : translator, arena, forward pass | 0 | terminée |
-| 2 | `save`/`load`/`reset`, format v2, tests de persistance | 1 | terminée |
-| 3 | Durcissement, harnais de tests, v1.0, CI Hurd | 1, 2 | terminée |
-| 4 | Réponses textuelles ancrées, `.nn` appris depuis `/db` | 3 + data-base 3 | en cours |
-| 5 | Modèles sparsiques 10^12 paramètres, `.nn` v3 | 3 | livrée |
+| 0 | Specification, contracts, `.nn` format | — | done |
+| 1 | MVP : translator, arena, forward pass | 0 | done |
+| 2 | `save`/`load`/`reset`, v2 format, persistence tests | 1 | done |
+| 3 | Hardening, test harness, v1.0, Hurd CI | 1, 2 | done |
+| 4 | Grounded textual answers, `.nn` learned from `/db` | 3 + data-base 3 | in progress |
+| 5 | Sparse models with 10^12 parameters, `.nn` v3 | 3 | delivered |
 
-Ce translator est la brique la plus basse de la pile : tout ce qui
-est au-dessus (orchestrateur, agrégation, votes) suppose que ce
-contrat tient. Il évoluera par versions de format explicites
-(`NET_FILE_VERSION`), jamais par changement silencieux.
+This translator is the lowest brick of the stack : everything
+above it (orchestrator, aggregation, votes) assumes this
+contract holds. It will evolve through explicit format versions
+(`NET_FILE_VERSION`), never through silent change.
 
 Claire Marie Coralie Énée — claire@gnu-ai.org
 GNU AI — https://gnu-ai.org

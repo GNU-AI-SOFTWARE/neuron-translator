@@ -8,12 +8,12 @@ else
 bin_PROGRAMS = sigmoid-neuron-translator
 endif
 
-# --- Le cœur de calcul ------------------------------------------------
-# neuron.c est du C23/POSIX pur (réseau sigmoïde feedforward,
-# mémoire contiguë, aucune allocation dans les chemins chauds) ;
-# trivfs-hooks.c implémente les fonctions trivfs_S_* appelées par
-# le demuxer de libtrivfs.  Ces deux fichiers sont liés dans tous
-# les cas ; seule la boucle principale change (voir configure.ac).
+# --- The compute core -------------------------------------------------
+# neuron.c is pure C23/POSIX (feedforward sigmoid network,
+# contiguous memory, no allocation in the hot paths) ;
+# trivfs-hooks.c implements the trivfs_S_* functions called by
+# the libtrivfs demuxer.  These two files are linked in all
+# cases ; only the main loop changes (see configure.ac).
 CORE_SOURCES = \
     neuron.c \
     llm.c \
@@ -60,10 +60,10 @@ SUFFIXES = .cu .sycl
 AM_CFLAGS = $(C23_CFLAGS) -D_GNU_SOURCE -D_POSIX_C_SOURCE=200809L \
             -DDEBUG -Wall -Wextra
 
-# --- La boucle principale, selon le système ---------------------------
-# Sur GNU/Hurd, main-hurd.c suit la structure canonique d'un
-# translator trivfs (trivfs_startup puis boucle serveur) ; ailleurs,
-# main.c construit le même binaire en mode vérification.
+# --- The main loop, depending on the system --------------------------
+# On GNU/Hurd, main-hurd.c follows the canonical structure of a
+# trivfs translator (trivfs_startup then server loop) ; elsewhere,
+# main.c builds the same binary in verification mode.
 if ON_HURD
 sigmoid_neuron_translator_SOURCES = $(CORE_SOURCES) $(CUDA_SOURCES) $(HIP_SOURCES) $(SYCL_SOURCES) main-hurd.c
 sigmoid_neuron_translator_CPPFLAGS = $(AM_CPPFLAGS) -DON_HURD

@@ -1,12 +1,12 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* SPDX-FileCopyrightText: 2026 Claire Marie Coralie Énée <claire@gnu-ai.org> */
 
-/* analyze.c — analyse sémantique d'un prompt (commande « analyze »).
+/* analyze.c — semantic analysis of a prompt (the "analyze" command).
  *
- * Style Delannoy : C23, POSIX 2008, aucune allocation, tampons bornés.
- * L'analyse extrait la signature de la demande pour que le retriever
- * classe mieux : une erreur nommée (SyntaxError, ligne 29, python)
- * doit primer sur une réponse générique.
+ * Delannoy style: C23, POSIX 2008, no allocation, bounded buffers.
+ * The analysis extracts the signature of the request so that the retriever
+ * ranks better: a named error (SyntaxError, line 29, python)
+ * must take precedence over a generic answer.
  *
  * score_boost = 8 * has_error + 5 * has_code + 3 * (intent == debug)
  */
@@ -22,7 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Dernière analyse JSON servie (affichée par network_status). */
+/* Last JSON analysis served (displayed by network_status). */
 static char g_last_analysis[1024];
 
 const char *
@@ -42,14 +42,14 @@ analyze_set_last (const char *json)
   snprintf (g_last_analysis, sizeof g_last_analysis, "%s", json);
 }
 
-/* Copie bornée. */
+/* Bounded copy. */
 static void
 copy_bounded (char *dst, size_t cap, const char *src)
 {
   snprintf (dst, cap, "%s", src);
 }
 
-/* Met TEXT en minuscules dans BUF (cap) — pour les recherches. */
+/* Lowercases TEXT into BUF (cap) — for lookups. */
 static void
 lowercase_into (const char *text, char *buf, size_t cap)
 {
@@ -59,9 +59,9 @@ lowercase_into (const char *text, char *buf, size_t cap)
   buf[i] = '\0';
 }
 
-/* Cherche le premier jeton de LOW qui se termine par "error" ou
- * "exception" (ex. "syntaxerror") et le recopie dans OUT. Retourne
- * true si trouvé. */
+/* Finds the first token of LOW that ends with "error" or
+ * "exception" (e.g. "syntaxerror") and copies it into OUT. Returns
+ * true if found. */
 static bool
 find_error_class (const char *low, char *out, size_t cap)
 {
@@ -77,7 +77,7 @@ find_error_class (const char *low, char *out, size_t cap)
         tok[tl++] = *s++;
       tok[tl] = '\0';
       while (*s != '\0' && isalnum ((unsigned char) *s))
-        s++;                    /* jetons trop longs ignorés */
+        s++;                    /* overlong tokens skipped */
       bool is_err = (tl >= 5 && strcmp (tok + tl - 5, "error") == 0)
                     || (tl >= 9 && strcmp (tok + tl - 9, "exception") == 0);
       if (is_err)
@@ -89,7 +89,7 @@ find_error_class (const char *low, char *out, size_t cap)
   return false;
 }
 
-/* Extrait « line N » / « ligne N » -> retourne N, ou 0. */
+/* Extracts "line N" / "ligne N" -> returns N, or 0. */
 static long
 find_line_number (const char *low)
 {
@@ -122,7 +122,7 @@ neuron_analyze (const char *text, struct neuron_analysis *out)
   char low[8192];
   lowercase_into (text, low, sizeof low);
 
-  /* --- intention ------------------------------------------------- */
+  /* --- intent ---------------------------------------------------- */
   if (strstr (low, "debug") || strstr (low, "corrige")
       || strstr (low, "fix") || strstr (low, "bug")
       || strstr (low, "erreur") || strstr (low, "error"))
@@ -137,12 +137,12 @@ neuron_analyze (const char *text, struct neuron_analysis *out)
   else
     copy_bounded (out->intent, sizeof out->intent, "question");
 
-  /* --- signature d'erreur ----------------------------------------- */
+  /* --- error signature ------------------------------------------- */
   out->has_error = find_error_class (low, out->error_class,
                                       sizeof out->error_class);
   out->line = find_line_number (low);
 
-  /* --- langage ----------------------------------------------------- */
+  /* --- language ---------------------------------------------------- */
   if (strstr (low, "python") || strstr (low, "def ")
       || strstr (low, "import ") || strstr (low, "```"))
     copy_bounded (out->language, sizeof out->language, "python");
@@ -154,14 +154,14 @@ neuron_analyze (const char *text, struct neuron_analysis *out)
   else
     copy_bounded (out->language, sizeof out->language, "text");
 
-  /* --- présence de code -------------------------------------------- */
+  /* --- code presence ----------------------------------------------- */
   out->has_code = strstr (low, "def ") != NULL
                   || strstr (low, "import ") != NULL
                   || strstr (low, "class ") != NULL
                   || strstr (low, "```") != NULL
                   || strstr (low, "python") != NULL;
 
-  /* --- bonus de score pour le retriever ---------------------------- */
+  /* --- score boost for the retriever ------------------------------- */
   out->score_boost = (out->has_error ? 8.0 : 0.0)
                      + (out->has_code ? 5.0 : 0.0)
                      + (strcmp (out->intent, "debug") == 0 ? 3.0 : 0.0);

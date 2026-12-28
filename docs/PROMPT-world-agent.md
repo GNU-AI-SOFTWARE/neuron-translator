@@ -8,25 +8,25 @@ General Public License as published by the Free Software Foundation,
 either version 3 of the License, or (at your option) any later version.
 -->
 
-# Mode « world agent » — où trouver le prompt d'implémentation
+# "world agent" mode — where to find the implementation prompt
 
-Décision d'architecture : le **world agent est codé dans
-[orchestrator-translator](../orchestrator-translator)**, pas ici. Le LLM
-(ce dépôt, nœuds `/llm<N>`, phase 4 de `PLAN.md`) n'est adressé que par
-I/O POSIX sur les nœuds montés — ce qui le rend **scriptable par les
-translators** : n'importe quel processus qui append sur `llm<N>.in` et
-réécrit `llm<N>.out` peut piloter ou remplacer le LLM.
+Architecture decision: the **world agent is implemented in
+[orchestrator-translator](../orchestrator-translator)**, not here. The LLM
+(this repository, `/llm<N>` nodes, phase 4 of `PLAN.md`) is addressed only
+via POSIX I/O on the mounted nodes — which makes it **scriptable by the
+translators**: any process that appends to `llm<N>.in` and rewrites
+`llm<N>.out` can drive or replace the LLM.
 
-Le prompt d'implémentation, explicite et complet (contrat JSON de la
-commande `{"command": "agent"}`, boucle percevoir → planifier → agir →
-observer, allowlist d'outils, persistance `/db`, tests), est :
+The implementation prompt, explicit and complete (JSON contract of the
+`{"command": "agent"}` command, perceive → plan → act → observe loop,
+tool allowlist, `/db` persistence, tests), is:
 
 - **[orchestrator-translator/docs/PROMPT-world-agent.md](../orchestrator-translator/docs/PROMPT-world-agent.md)**
-- avec les tests fournis : `orchestrator-translator/tests/test_agent.sh`
-  (hôte, LLM scripté via les fichiers du translator en mode `dir:`) et
-  `tests/test_agent_e2e.sh` (VM Hurd), plus la démo
+- with the provided tests: `orchestrator-translator/tests/test_agent.sh`
+  (host, scripted LLM via the translator files in `dir:` mode) and
+  `tests/test_agent_e2e.sh` (Hurd VM), plus the demo
   `scripts/agent-demo.sh`.
 
-Règles de licence communes : code 100 % original (inspiration conceptuelle
-des patterns d'agents de Mistral, **aucune ligne copiée**), en-têtes
-`SPDX-License-Identifier: GPL-3.0-or-later` sur les fichiers nouveaux.
+Common licensing rules: 100 % original code (conceptual inspiration from
+Mistral's agent patterns, **no line copied**), `SPDX-License-Identifier:
+GPL-3.0-or-later` headers on new files.
