@@ -87,16 +87,28 @@ static char *read_file(const char *path, size_t *len)
     return buf;
 }
 
-static char *status_line(const char *format, ...)
+/* reply — format the status line for a command into out/outlen;
+ * when RECORD is non-zero it is also copied to g_last (the value the
+ * status node reports as "LLM generation (last)").  Returns 0, or
+ * ENOMEM (with out = NULL, outlen = 0) when the allocation fails. */
+static int reply(char **out, size_t *outlen, int record,
+                 const char *format, ...)
 {
     char *buf = malloc(512);
-    if (!buf)
-        return NULL;
+    if (!buf) {
+        *out = NULL;
+        *outlen = 0;
+        return ENOMEM;
+    }
     va_list args;
     va_start(args, format);
     vsnprintf(buf, 512, format, args);
     va_end(args);
-    return buf;
+    if (record)
+        snprintf(g_last, sizeof g_last, "%s", buf);
+    *out = buf;
+    *outlen = strlen(buf);
+    return 0;
 }
 
 int llm_node_command(const char *cmd, char **out, size_t *outlen)
@@ -113,9 +125,7 @@ int llm_node_command(const char *cmd, char **out, size_t *outlen)
             return e;
         size_t w = llm_generate(&g_llm, prompt, g_last, sizeof g_last,
                                 64, 0.8, 1);
-        *out = status_line("gen: %zu token(s) generated", w);
-        *outlen = *out ? strlen(*out) : 0;
-        return *out ? 0 : ENOMEM;
+        return reply(out, outlen, 0, "gen: %zu token(s) generated", w);
     }
     /* genx <temp> <topk> <topp> <max> <seed> <prompt...> — phase 1.1:
      * streaming KV-cache decode with temperature + top-k + top-p. */
@@ -133,9 +143,7 @@ int llm_node_command(const char *cmd, char **out, size_t *outlen)
             return e;
         size_t w = llm_generate_ex(&g_llm, prompt, g_last, sizeof g_last,
                                    max, temp, topk, topp, seed);
-        *out = status_line("genx: %zu byte(s) generated", w);
-        *outlen = *out ? strlen(*out) : 0;
-        return *out ? 0 : ENOMEM;
+        return reply(out, outlen, 0, "genx: %zu byte(s) generated", w);
     }
     /* bpe <corpus-path> <n_merges> — train and install a BPE table. */
     if (!strncmp(cmd, "bpe ", 4)) {
@@ -163,12 +171,9 @@ int llm_node_command(const char *cmd, char **out, size_t *outlen)
         free(a); free(b);
         if (e)
             return e;
-        *out = status_line("bpe %s: %zu merges installed (vocab %zu)",
-                           path, nm, (size_t)(LLM_TOK_FIRST_MERGE + nm));
-        if (*out)
-            snprintf(g_last, sizeof g_last, "%s", *out);
-        *outlen = *out ? strlen(*out) : 0;
-        return *out ? 0 : ENOMEM;
+        return reply(out, outlen, 1,
+                     "bpe %s: %zu merges installed (vocab %zu)",
+                     path, nm, (size_t)(LLM_TOK_FIRST_MERGE + nm));
     }
     if (!strncmp(cmd, "train ", 6)) {
         const char *path = cmd + 6;
@@ -187,12 +192,8 @@ int llm_node_command(const char *cmd, char **out, size_t *outlen)
         llm_train(&g_llm, ids, n, 500, 0.05);
         double after = llm_loss(&g_llm, ids, n);
         free(ids);
-        *out = status_line("train %s: %zu tokens, loss %.4f -> %.4f",
-                           path, n, before, after);
-        if (*out)
-            snprintf(g_last, sizeof g_last, "%s", *out);
-        *outlen = *out ? strlen(*out) : 0;
-        return *out ? 0 : ENOMEM;
+        return reply(out, outlen, 1, "train %s: %zu tokens, loss %.4f -> %.4f",
+                     path, n, before, after);
     }
     if (!strncmp(cmd, "llm save ", 9) || !strncmp(cmd, "llm load ", 9)) {
         int saving = cmd[4] == 's';
@@ -203,11 +204,8 @@ int llm_node_command(const char *cmd, char **out, size_t *outlen)
         int ok = saving ? llm_save(&g_llm, path) : llm_load(&g_llm, path);
         if (ok != 0)
             return errno ? errno : EINVAL;
-        *out = status_line("llm %s %s: ok", saving ? "save" : "load", path);
-        if (*out)
-            snprintf(g_last, sizeof g_last, "%s", *out);
-        *outlen = *out ? strlen(*out) : 0;
-        return *out ? 0 : ENOMEM;
+        return reply(out, outlen, 1, "llm %s %s: ok",
+                     saving ? "save" : "load", path);
     }
     /* llm slice A:B — pipeline shard block range (phase 1.5) */
     if (!strncmp(cmd, "llm slice ", 10)) {
@@ -219,11 +217,7 @@ int llm_node_command(const char *cmd, char **out, size_t *outlen)
             return e;
         if (llm_slice(&g_llm, lo, hi) != 0)
             return EINVAL;
-        *out = status_line("llm slice %u:%u: ok", lo, hi);
-        if (*out)
-            snprintf(g_last, sizeof g_last, "%s", *out);
-        *outlen = *out ? strlen(*out) : 0;
-        return *out ? 0 : ENOMEM;
+        return reply(out, outlen, 1, "llm slice %u:%u: ok", lo, hi);
     }
     /* llm kvreset */
     if (!strcmp(cmd, "llm kvreset")) {
@@ -234,17 +228,18 @@ int llm_node_command(const char *cmd, char **out, size_t *outlen)
         g_hidden_n = 0;
         g_next = 0;
         g_next_valid = 0;
-        *out = status_line("llm kvreset: ok");
-        if (*out)
-            snprintf(g_last, sizeof g_last, "%s", *out);
-        *outlen = *out ? strlen(*out) : 0;
-        return *out ? 0 : ENOMEM;
+        return reply(out, outlen, 1, "llm kvreset: ok");
     }
     /* llm step <pos> token <id> | llm step <pos> vec v0,...,vN */
     if (!strncmp(cmd, "llm step ", 9)) {
         unsigned pos;
         int consumed = 0;
         if (sscanf(cmd + 9, "%u %n", &pos, &consumed) != 1)
+            return EINVAL;
+        /* pos indexes the KV cache ([LLM_MAX_SEQ] rows): out-of-range
+         * positions are a client error, not a silent no-op (the forward
+         * step itself would just return early and we would report ok). */
+        if (pos >= LLM_MAX_SEQ)
             return EINVAL;
         const char *mode = cmd + 9 + consumed;
         int e = ensure_llm();
@@ -280,11 +275,7 @@ int llm_node_command(const char *cmd, char **out, size_t *outlen)
         g_hidden_n = LLM_D_MODEL;
         for (size_t i = 0; i < LLM_D_MODEL; i++)
             g_hidden[i] = h[i];
-        *out = status_line("llm step %u: ok", pos);
-        if (*out)
-            snprintf(g_last, sizeof g_last, "%s", *out);
-        *outlen = *out ? strlen(*out) : 0;
-        return *out ? 0 : ENOMEM;
+        return reply(out, outlen, 1, "llm step %u: ok", pos);
     }
     /* llm sample <temp> <topk> <topp> <seed> */
     if (!strncmp(cmd, "llm sample ", 11)) {
@@ -297,11 +288,7 @@ int llm_node_command(const char *cmd, char **out, size_t *outlen)
             return e;
         g_next = llm_sample_row0(&g_llm, temp, topk, topp, seed);
         g_next_valid = 1;
-        *out = status_line("llm sample: next=%u", g_next);
-        if (*out)
-            snprintf(g_last, sizeof g_last, "%s", *out);
-        *outlen = *out ? strlen(*out) : 0;
-        return *out ? 0 : ENOMEM;
+        return reply(out, outlen, 1, "llm sample: next=%u", g_next);
     }
     /* llm tok2text i0,i1,... */
     if (!strncmp(cmd, "llm tok2text ", 13)) {
@@ -322,9 +309,7 @@ int llm_node_command(const char *cmd, char **out, size_t *outlen)
         if (e)
             return e;
         llm_decode(&g_llm, ids, n, g_last, sizeof g_last);
-        *out = status_line("llm tok2text: %zu token(s)", n);
-        *outlen = *out ? strlen(*out) : 0;
-        return *out ? 0 : ENOMEM;
+        return reply(out, outlen, 0, "llm tok2text: %zu token(s)", n);
     }
     return EINVAL;
 }

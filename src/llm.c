@@ -448,6 +448,18 @@ llm_load_verified(const char *path, LlmModel *out)
         out->train_at = at;
         out->has_train_info = true;
     }
+    /* Reject non-finite parameters, exactly like the .nn loader does for
+     * its weight/voltage arrays: a NaN/Inf in params would silently poison
+     * every forward pass once loaded. */
+    {
+        const float *pf = (const float *)(buf + off);
+        for (size_t i = 0; i < LLM_PARAM_FLOATS; i++)
+            if (!isfinite(pf[i])) {
+                free(buf);
+                errno = EINVAL;
+                goto fail;
+            }
+    }
     memcpy(out->params, buf + off, LLM_PARAM_FLOATS * sizeof(float));
     if (n_merges) {
         memcpy(out->bpe_a, buf + off + LLM_PARAM_FLOATS * sizeof(float),
