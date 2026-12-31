@@ -97,3 +97,6 @@ test-model.nn
 *.tmp
 __pycache__/
 *.pyc
+*.sha256
+regression-model-*/
+test-model-*.nn
