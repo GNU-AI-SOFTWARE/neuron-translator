@@ -103,6 +103,7 @@
 #include <fcntl.h>
 
 #include "neuron.h"
+#include "sha256.h"
 
 
 /*****************************************************************************
@@ -1068,6 +1069,118 @@ static bool network_save_fd(const CompactNeuralNetwork *net, int fd)
     return fclose(fp) == 0;
 }
 
+/* --- Integrity sidecar -------------------------------------------------
+ * The .nn format is frozen (the GNU-Linux module and existing model
+ * files depend on its layout), so authenticity is enforced with a
+ * sidecar seal: network_save() writes <file>.sha256 (hex SHA-256 of
+ * the whole file, mode 0600, published atomically), and network_load()
+ * verifies it when present, in constant time.  A missing sidecar means
+ * a legacy file and loads as before; file permissions (0640, owner
+ * only) are the second line of defense against rewriting the model
+ * or its seal. */
+static bool
+nn_hash_fd(int fd, uint8_t out[SHA256_DIGEST_SIZE])
+{
+    Sha256 c;
+    uint8_t buf[65536];
+    ssize_t r;
+    sha256_init(&c);
+    while ((r = read(fd, buf, sizeof buf)) > 0)
+        sha256_update(&c, buf, (size_t)r);
+    if (r < 0)
+        return false;
+    sha256_final(&c, out);
+    return true;
+}
+
+static bool
+nn_sidecar_path(const char *filename, char *out, size_t cap)
+{
+    size_t l = strlen(filename);
+    if (l > cap - 8) return false;
+    snprintf(out, cap, "%s.sha256", filename);
+    return true;
+}
+
+static bool
+nn_write_sidecar(const char *filename)
+{
+    char path[4096 + 8];
+    char tmp[4096 + 24];
+    uint8_t digest[SHA256_DIGEST_SIZE];
+    char hex[SHA256_DIGEST_SIZE * 2 + 2];
+
+    if (!nn_sidecar_path(filename, path, sizeof path))
+        return false;
+    int fd = open(filename, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0)
+        return false;
+    bool ok = nn_hash_fd(fd, digest);
+    close(fd);
+    if (!ok)
+        return false;
+    for (unsigned i = 0; i < SHA256_DIGEST_SIZE; i++)
+        snprintf(hex + i * 2, 3, "%02x", digest[i]);
+    hex[SHA256_DIGEST_SIZE * 2] = '\n';
+
+    snprintf(tmp, sizeof tmp, "%s.tmp.XXXXXX", path);
+    int tfd = mkstemp(tmp);
+    if (tfd < 0)
+        return false;
+    fchmod(tfd, 0600);
+    ok = write(tfd, hex, sizeof hex) == (ssize_t)sizeof hex;
+    if (ok)
+        ok = rename(tmp, path) == 0;
+    if (!ok)
+        unlink(tmp);
+    close(tfd);
+    return ok;
+}
+
+/* Verify the sidecar seal of FILENAME.  Returns true when no sidecar
+ * exists (legacy file), false on mismatch or I/O error. */
+static bool
+nn_verify_sidecar(const char *filename)
+{
+    char path[4096 + 8];
+    char hex[SHA256_DIGEST_SIZE * 2 + 2];
+    uint8_t digest[SHA256_DIGEST_SIZE], stored[SHA256_DIGEST_SIZE];
+
+    if (!nn_sidecar_path(filename, path, sizeof path))
+        return false;
+    int sfd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (sfd < 0)
+        return errno == ENOENT;   /* no seal: legacy file */
+    ssize_t r = read(sfd, hex, sizeof hex);
+    close(sfd);
+    if (r != (ssize_t)sizeof hex)
+        return false;
+    for (unsigned i = 0; i < SHA256_DIGEST_SIZE; i++)
+    {
+        char hi = hex[i * 2], lo = hex[i * 2 + 1];
+        int h, l;
+        if (hi >= '0' && hi <= '9') h = hi - '0';
+        else if (hi >= 'a' && hi <= 'f') h = hi - 'a' + 10;
+        else return false;
+        if (lo >= '0' && lo <= '9') l = lo - '0';
+        else if (lo >= 'a' && lo <= 'f') l = lo - 'a' + 10;
+        else return false;
+        stored[i] = (uint8_t)((h << 4) | l);
+    }
+    int fd = open(filename, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0)
+        return false;
+    bool ok = nn_hash_fd(fd, digest);
+    close(fd);
+    if (!ok)
+        return false;
+    /* constant-time compare */
+    volatile uint8_t d = 0;
+    for (unsigned i = 0; i < SHA256_DIGEST_SIZE; i++)
+        d |= digest[i] ^ stored[i];
+    return d == 0;
+}
+
 bool network_save(const CompactNeuralNetwork *net, const char *filename)
 {
     if (!net || !net->initialized || !filename || !*filename) {
@@ -1091,6 +1204,7 @@ bool network_save(const CompactNeuralNetwork *net, const char *filename)
     if (fd < 0) { free(temporary); return false; }
     bool ok = network_save_fd(net, fd);
     if (ok) ok = rename(temporary, filename) == 0;
+    if (ok) (void)nn_write_sidecar(filename);  /* best effort seal */
     int error = errno;
     if (!ok) unlink(temporary);
     free(temporary);
@@ -1355,6 +1469,14 @@ bool network_load(CompactNeuralNetwork *net, const char *filename)
         return false;
     }
     if (!S_ISREG(file_stat.st_mode)) { close(fd); errno = EINVAL; return false; }
+    /* Integrity seal: refuse a model whose .sha256 sidecar exists and
+       does not match (tampered weights); a missing sidecar is a legacy
+       file and loads as before. */
+    if (!nn_verify_sidecar(filename)) {
+        close(fd);
+        errno = EIO;
+        return false;
+    }
     FILE *fp = fdopen(fd, "rb");
     if (!fp) { int error = errno; close(fd); errno = error; return false; }
 
