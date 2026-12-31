@@ -17,6 +17,7 @@
 #ifdef HAVE_CUDA
 /* Implemented in llm-cuda.cu (compiled by nvcc). */
 int llm_cuda_init(void);
+int llm_cuda_devices(void);
 void llm_cuda_matvec(const float *x, const float *W,
                      size_t din, size_t dout, float *y);
 void llm_cuda_attn_scores(const float *Q, const float *K, float *att,
@@ -155,7 +156,6 @@ int llm_cuda_device_count(void)
         return 0;
     int n = 0;
     /* llm_cuda_init() cached the count; ask the runtime again cheaply. */
-    extern int llm_cuda_devices(void);
     n = llm_cuda_devices();
     return n;
 #else

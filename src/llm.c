@@ -36,7 +36,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 /*****************************************************************************
  *                                                                           *
@@ -328,9 +330,30 @@ void llm_free(LlmModel *m)
 
 int llm_save(const LlmModel *m, const char *path)
 {
-    if (!m || !m->initialized || !path) { errno = EINVAL; return -1; }
-    FILE *f = fopen(path, "wb");
-    if (!f) return -1;
+    if (!m || !m->initialized || !path || !*path) { errno = EINVAL; return -1; }
+    /* Never replace devices, symlinks or other special files. Publish a
+     * complete private model with rename, leaving an old model on failure
+     * (same contract as network_save). */
+    struct stat st;
+    if (lstat(path, &st) == 0) {
+        if (!S_ISREG(st.st_mode)) { errno = EINVAL; return -1; }
+    } else if (errno != ENOENT) {
+        return -1;
+    }
+    size_t length = strlen(path);
+    if (length > SIZE_MAX - 12) { errno = ENAMETOOLONG; return -1; }
+    char *temporary = malloc(length + 12);
+    if (!temporary) { errno = ENOMEM; return -1; }
+    snprintf(temporary, length + 12, "%s.tmp.XXXXXX", path);
+    int fd = mkstemp(temporary);
+    if (fd < 0) { free(temporary); return -1; }
+    FILE *f = fdopen(fd, "wb");
+    if (!f) {
+        close(fd);
+        unlink(temporary);
+        free(temporary);
+        return -1;
+    }
     uint32_t header[4] = { LLM_FILE_MAGIC, LLM_FILE_VERSION,
                            LLM_PARAM_FLOATS, (uint32_t)m->n_merges };
     /* traininfo trailer (32 bytes): lr, epochs, loss, at (all 8 bytes) */
@@ -367,6 +390,11 @@ int llm_save(const LlmModel *m, const char *path)
           && fwrite(digest, 1, sizeof digest, f) == sizeof digest;
     if (fclose(f) != 0)
         ok = 0;
+    if (ok) ok = rename(temporary, path) == 0;
+    int error = errno;
+    if (!ok) unlink(temporary);
+    free(temporary);
+    errno = error;
     return ok ? 0 : -1;
 }
 
@@ -442,6 +470,11 @@ llm_load_verified(const char *path, LlmModel *out)
         memcpy(&ep, buf + off + payload + 8, 8);
         memcpy(&loss, buf + off + payload + 16, 8);
         memcpy(&at, buf + off + payload + 24, 8);
+        /* the seal covers the trailer, but still reject NaN/Inf scalars:
+         * a poisoned lr/loss would corrupt every later train report */
+        if (!isfinite(lr) || lr < 0.0 || !isfinite(loss) || loss < 0.0) {
+            free(buf); errno = EINVAL; goto fail;
+        }
         out->train_lr = lr;
         out->train_epochs = ep;
         out->train_loss = loss;

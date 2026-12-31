@@ -1618,9 +1618,9 @@ bool network_load(CompactNeuralNetwork *net, const char *filename)
                 }
         }
         /* v5: training trailer right after the v4 block, then EOF */
+        NetTrainTrailer tr;
+        int have_trailer = 0;
         if (version == NET_FILE_VERSION_TRAINED) {
-            NetTrainTrailer tr;
-
             if (fread(&tr, sizeof tr, 1, fp) != 1 ||
                 tr.magic != NET_TRAIN_MAGIC ||
                 tr.version != NET_TRAIN_VERSION ||
@@ -1630,17 +1630,22 @@ bool network_load(CompactNeuralNetwork *net, const char *filename)
                 errno = EINVAL;
                 goto fail_block;
             }
-            net->has_train_info = true;
-            net->train_lr = tr.learning_rate;
-            net->train_epochs = tr.epochs;
-            net->train_loss = tr.final_loss;
-            net->train_at = tr.trained_at;
+            have_trailer = 1;
         }
         /* exact length: no trailing bytes after the v4 block (+trailer) */
         if (fgetc(fp) != EOF) {
             free(rec_w);
             errno = EINVAL;
             goto fail_block;
+        }
+        /* Commit the training metadata only once every check has passed:
+         * a failed load must not mutate the live net's train_* fields. */
+        if (have_trailer) {
+            net->has_train_info = true;
+            net->train_lr = tr.learning_rate;
+            net->train_epochs = tr.epochs;
+            net->train_loss = tr.final_loss;
+            net->train_at = tr.trained_at;
         }
     } else {
         /* v2 file: default dynamics, no training metadata */

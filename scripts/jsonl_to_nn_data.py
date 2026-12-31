@@ -42,7 +42,7 @@ def vectorize(text, dim):
     return v
 
 
-def records_from_line(line, dim, out_dim, src):
+def records_from_line(line, dim, out_dim):
     """Yield {"input":…, "output":…} dicts for one input line."""
     rec = json.loads(line)
     if isinstance(rec.get("input"), list) and isinstance(rec.get("output"), list):
@@ -95,7 +95,7 @@ def main():
                 continue
             n_in += 1
             try:
-                for rec in records_from_line(line, args.dim, args.out_dim, args.inp):
+                for rec in records_from_line(line, args.dim, args.out_dim):
                     fo.write(json.dumps(rec) + "\n")
                     n_out += 1
                     if args.max_records and n_out >= args.max_records:

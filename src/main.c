@@ -303,12 +303,10 @@ int main(int argc, char *argv[])
     log_debug_message("[DEBUG] main(): Starting sigmoid-neuron-translator (non-Hurd system)");
 #endif
     
-    /* Initialize global network state to zero */
-    extern CompactNeuralNetwork global_network;
+    /* Initialize global network state to zero (declared in trivfs-hooks.h) */
     memset(&global_network, 0, sizeof(global_network));
     
     /* Set up trivfs control port */
-    extern mach_port_t trivfs_control;
     trivfs_control = MACH_PORT_NULL;
     
     /* Initialize network with default topology */

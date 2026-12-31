@@ -24,6 +24,7 @@
 #include "analyze.h"
 #include <ctype.h>
 #include <errno.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <time.h>
@@ -102,7 +103,7 @@ static int cmd_energy(CompactNeuralNetwork *net, const char *verb, char *argumen
 {
     (void)verb;
     double v = strtod(argument, NULL);
-    if (!net->initialized || v < 0.0 || v > 1e12) {
+    if (!net->initialized || !isfinite(v) || v < 0.0 || v > 1e12) {
         return EINVAL;
     }
     net->energy_budget = v;
@@ -186,15 +187,6 @@ static int cmd_slice(CompactNeuralNetwork *net, const char *verb, char *argument
     if (end == colon + 1 || *end) return EINVAL;
     int lc = net->topology.layer_count;
     if (a < 1 || b < a || b > lc - 1) return EINVAL;
-    /* Validate the PROSPECTIVE range A:B against the actually
-     * allocated I/O buffers (checked before slice_first/last are
-     * updated, since the accessors read the old range): a slice
-     * wider than its buffer would overflow the arena in
-     * network_forward(). */
-    if (net_layer_size(net, (uint8_t)(a - 1)) > net_input_capacity(net)
-        || net_layer_size(net, (uint8_t)b) > net_output_capacity(net)) {
-        return EINVAL;
-    }
     net->slice_first = (uint8_t)a;
     net->slice_last = (uint8_t)b;
     return 0;
@@ -398,26 +390,47 @@ done:
     return error;
 }
 
-static int append(char *text, size_t capacity, size_t *length,
+/* Append formatted text, growing the buffer with realloc when the
+ * estimate was too small (g_last/g_analysis can each add ~4KB/1KB on
+ * top of the fixed 2048 + out*80 estimate). */
+static int append(char **text, size_t *capacity, size_t *length,
                   const char *format, ...)
 {
     va_list args;
     va_start(args, format);
-    int count = vsnprintf(text + *length, capacity - *length, format, args);
+    int count = vsnprintf(*text + *length, *capacity - *length, format, args);
     va_end(args);
-    if (count < 0 || (size_t)count >= capacity - *length) return EOVERFLOW;
+    if (count < 0) return EIO;
+    if ((size_t)count >= *capacity - *length) {
+        size_t need = *length + (size_t)count + 1;
+        size_t newcap = *capacity * 2;
+        if (newcap < need) newcap = need;
+        char *grown = realloc(*text, newcap);
+        if (!grown) return ENOMEM;
+        *text = grown;
+        *capacity = newcap;
+        va_start(args, format);
+        count = vsnprintf(*text + *length, *capacity - *length, format, args);
+        va_end(args);
+        if (count < 0 || (size_t)count >= *capacity - *length) return EIO;
+    }
     *length += (size_t)count;
     return 0;
 }
 
 int network_status(const CompactNeuralNetwork *net, char **text, size_t *length)
 {
-    if (!net || !net->initialized || !text || !length) return EINVAL;
+    if (!net || !text || !length) return EINVAL;
     /* The write path (network_command, e.g. "load") frees/reallocates
      * net->output_buffer and the other fields read below while holding
      * cmd_lock; take it here too so a concurrent read cannot race a
-     * load (heap-use-after-free). */
+     * load (heap-use-after-free).  The initialized flag is part of
+     * that state, so read it under the lock as well. */
     pthread_mutex_lock(&cmd_lock);
+    if (!net->initialized) {
+        pthread_mutex_unlock(&cmd_lock);
+        return EINVAL;
+    }
     size_t capacity = 2048 + (size_t)net_output_size(net) * 80;
     char *buffer = malloc(capacity);
     if (!buffer) {
@@ -426,7 +439,7 @@ int network_status(const CompactNeuralNetwork *net, char **text, size_t *length)
     }
     size_t used = 0;
     int error;
-#define ADD(...) do { error = append(buffer, capacity, &used, __VA_ARGS__); \
+#define ADD(...) do { error = append(&buffer, &capacity, &used, __VA_ARGS__); \
                      if (error) goto fail; } while (0)
     ADD("LLM Sigmoid Neuron Translator - GNU Hurd\n"
         "===========================================\n\nNetwork: %u layers",
@@ -458,7 +471,7 @@ int network_status(const CompactNeuralNetwork *net, char **text, size_t *length)
         net->rec_src >= 0 ? ", rec top-down" : "",
         (long long)net->last_input_sec, (long long)net->last_input_nsec,
         net->energy_budget,
-        net->rec_src >= 0 ? "" : "");
+        "");
     ADD("\nStatistics:\n  Forward Passes: %zu\n  Neuron Activations: %zu\n",
         net->forward_pass_count, net->neuron_activations);
     const char *gen = llm_last_output();

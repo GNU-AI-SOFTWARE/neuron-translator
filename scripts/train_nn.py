@@ -34,6 +34,7 @@ MAGIC = 0x4E455552          # bytes 52 55 45 4e on little-endian
 VERSION = 2
 MAX_LAYERS = 8
 MAX_NEURONS_PER_LAYER = 8192
+NET_MAX_TOTAL_WEIGHTS = 256 * 1024 * 1024   # must match include/neuron.h
 DEFAULT_RESET_POTENTIAL = -80.0   # mV, as shown by cat /llm1
 
 
@@ -230,6 +231,13 @@ def main():
     for s in sizes:
         if s < 1 or s > MAX_NEURONS_PER_LAYER:
             sys.exit(f"layer size {s} out of range 1..{MAX_NEURONS_PER_LAYER}")
+    # Cap the TOTAL weight count before allocating: the .nn loader rejects
+    # files above NET_MAX_TOTAL_WEIGHTS, so training a bigger net would only
+    # produce an unloadable model (and a huge pre-allocation here).
+    total_weights = sum(sizes[k] * sizes[k - 1] for k in range(1, len(sizes)))
+    if total_weights > NET_MAX_TOTAL_WEIGHTS:
+        sys.exit(f"total weights {total_weights} exceed "
+                 f"NET_MAX_TOTAL_WEIGHTS ({NET_MAX_TOTAL_WEIGHTS})")
     if sizes[0] != in_size or sizes[-1] != out_size:
         sys.exit(f"topology {sizes} does not match data sizes {in_size}->{out_size}")
 

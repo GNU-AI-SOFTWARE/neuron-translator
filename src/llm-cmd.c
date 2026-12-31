@@ -189,7 +189,10 @@ int llm_node_command(const char *cmd, char **out, size_t *outlen)
         free(text);
         if (n < 2) { free(ids); return EINVAL; }
         double before = llm_loss(&g_llm, ids, n);
-        llm_train(&g_llm, ids, n, 500, 0.05);
+        /* Per-command step budget: 500 steps blocked the node for ~134s;
+         * 50 keeps a single "train" write responsive while still reducing
+         * the loss measurably. */
+        llm_train(&g_llm, ids, n, 50, 0.05);
         double after = llm_loss(&g_llm, ids, n);
         free(ids);
         return reply(out, outlen, 1, "train %s: %zu tokens, loss %.4f -> %.4f",
