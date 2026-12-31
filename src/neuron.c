@@ -105,6 +105,9 @@
 #include "neuron.h"
 #include "sha256.h"
 
+/* defined in sha256.c: load the model-seal HMAC key (env/file) */
+extern bool nn_load_key(uint8_t key[SHA256_DIGEST_SIZE]);
+
 
 /*****************************************************************************
  *                                                                           *
@@ -1093,6 +1096,23 @@ nn_hash_fd(int fd, uint8_t out[SHA256_DIGEST_SIZE])
     return true;
 }
 
+
+static bool
+nn_hmac_fd(int fd, const uint8_t key[SHA256_DIGEST_SIZE],
+           uint8_t out[SHA256_DIGEST_SIZE])
+{
+    HmacSha256 h;
+    uint8_t buf[65536];
+    ssize_t r;
+    hmac_sha256_init(&h, key, SHA256_DIGEST_SIZE);
+    while ((r = read(fd, buf, sizeof buf)) > 0)
+        hmac_sha256_update(&h, buf, (size_t)r);
+    if (r < 0)
+        return false;
+    hmac_sha256_final(&h, out);
+    return true;
+}
+
 static bool
 nn_sidecar_path(const char *filename, char *out, size_t cap)
 {
@@ -1108,27 +1128,41 @@ nn_write_sidecar(const char *filename)
     char path[4096 + 8];
     char tmp[4096 + 24];
     uint8_t digest[SHA256_DIGEST_SIZE];
-    char hex[SHA256_DIGEST_SIZE * 2 + 2];
+    char hex[5 + SHA256_DIGEST_SIZE * 2 + 2];
 
     if (!nn_sidecar_path(filename, path, sizeof path))
         return false;
+    uint8_t key[SHA256_DIGEST_SIZE];
+    bool keyed = nn_load_key(key);
     int fd = open(filename, O_RDONLY | O_NOFOLLOW);
     if (fd < 0)
         return false;
-    bool ok = nn_hash_fd(fd, digest);
+    bool ok;
+    size_t hexlen;
+    if (keyed)
+      {
+        ok = nn_hmac_fd(fd, key, digest);
+        memcpy(hex, "hmac:", 5);
+        hexlen = 5 + SHA256_DIGEST_SIZE * 2 + 1;
+      }
+    else
+      {
+        ok = nn_hash_fd(fd, digest);
+        hexlen = SHA256_DIGEST_SIZE * 2 + 1;
+      }
     close(fd);
     if (!ok)
         return false;
     for (unsigned i = 0; i < SHA256_DIGEST_SIZE; i++)
-        snprintf(hex + i * 2, 3, "%02x", digest[i]);
-    hex[SHA256_DIGEST_SIZE * 2] = '\n';
+        snprintf(hex + (keyed ? 5 : 0) + i * 2, 3, "%02x", digest[i]);
+    hex[hexlen - 1] = '\n';
 
     snprintf(tmp, sizeof tmp, "%s.tmp.XXXXXX", path);
     int tfd = mkstemp(tmp);
     if (tfd < 0)
         return false;
     fchmod(tfd, 0600);
-    ok = write(tfd, hex, sizeof hex) == (ssize_t)sizeof hex;
+    ok = write(tfd, hex, hexlen) == (ssize_t)hexlen;
     if (ok)
         ok = rename(tmp, path) == 0;
     if (!ok)
@@ -1143,21 +1177,33 @@ static bool
 nn_verify_sidecar(const char *filename)
 {
     char path[4096 + 8];
-    char hex[SHA256_DIGEST_SIZE * 2 + 2];
+    char hex[5 + SHA256_DIGEST_SIZE * 2 + 2];
     uint8_t digest[SHA256_DIGEST_SIZE], stored[SHA256_DIGEST_SIZE];
+    uint8_t key[SHA256_DIGEST_SIZE];
 
     if (!nn_sidecar_path(filename, path, sizeof path))
         return false;
     int sfd = open(path, O_RDONLY | O_NOFOLLOW);
     if (sfd < 0)
         return errno == ENOENT;   /* no seal: legacy file */
-    ssize_t r = read(sfd, hex, sizeof hex);
+    ssize_t r = read(sfd, hex, sizeof hex - 1);
     close(sfd);
-    if (r != (ssize_t)sizeof hex)
+    if (r <= 0)
         return false;
+    hex[r] = '\0';
+    /* keyed seal? */
+    bool keyed = (strncmp(hex, "hmac:", 5) == 0);
+    if (keyed && r != 5 + (ssize_t)(SHA256_DIGEST_SIZE * 2) + 1)
+        return false;
+    if (!keyed && r != (ssize_t)(SHA256_DIGEST_SIZE * 2) + 1)
+        return false;
+    bool have_key = nn_load_key(key);
+    if (keyed && !have_key)
+        return false;   /* sealed with a key we do not have: fail closed */
+    const char *hexp = keyed ? hex + 5 : hex;
     for (unsigned i = 0; i < SHA256_DIGEST_SIZE; i++)
     {
-        char hi = hex[i * 2], lo = hex[i * 2 + 1];
+        char hi = hexp[i * 2], lo = hexp[i * 2 + 1];
         int h, l;
         if (hi >= '0' && hi <= '9') h = hi - '0';
         else if (hi >= 'a' && hi <= 'f') h = hi - 'a' + 10;
@@ -1170,7 +1216,7 @@ nn_verify_sidecar(const char *filename)
     int fd = open(filename, O_RDONLY | O_NOFOLLOW);
     if (fd < 0)
         return false;
-    bool ok = nn_hash_fd(fd, digest);
+    bool ok = keyed ? nn_hmac_fd(fd, key, digest) : nn_hash_fd(fd, digest);
     close(fd);
     if (!ok)
         return false;
@@ -1217,7 +1263,8 @@ bool network_save(const CompactNeuralNetwork *net, const char *filename)
  * FILE_STAT on both success and failure.  Same transactional contract
  * as the v2 loader: *net is only replaced once everything validated. */
 static bool network_load_v3(CompactNeuralNetwork *net, FILE *fp,
-                            const struct stat *file_stat)
+                            const struct stat *file_stat,
+                            const char *filename)
 {
     NetworkTopologyV3 topo3 = {0};
     SparseWeight *entries = NULL;
@@ -1367,6 +1414,9 @@ static bool network_load_v3(CompactNeuralNetwork *net, FILE *fp,
 
     if (fgetc(fp) != EOF) { errno = EINVAL; goto fail_block; }
     if (ferror(fp)) { errno = EIO; goto fail_block; }
+    /* Integrity seal AFTER structural validation (malformed files keep
+       their EINVAL) but BEFORE any commit to *net. */
+    if (!nn_verify_sidecar(filename)) { errno = EIO; goto fail_block; }
     memcpy(inb, volt, topo3.input_size * elem);
     memcpy(outb, volt + layer_offsets[topo3.layer_count - 1],
            topo3.output_size * elem);
@@ -1469,14 +1519,6 @@ bool network_load(CompactNeuralNetwork *net, const char *filename)
         return false;
     }
     if (!S_ISREG(file_stat.st_mode)) { close(fd); errno = EINVAL; return false; }
-    /* Integrity seal: refuse a model whose .sha256 sidecar exists and
-       does not match (tampered weights); a missing sidecar is a legacy
-       file and loads as before. */
-    if (!nn_verify_sidecar(filename)) {
-        close(fd);
-        errno = EIO;
-        return false;
-    }
     FILE *fp = fdopen(fd, "rb");
     if (!fp) { int error = errno; close(fd); errno = error; return false; }
 
@@ -1498,7 +1540,7 @@ bool network_load(CompactNeuralNetwork *net, const char *filename)
     /* Phase 4: v3 files are sparse models and take a dedicated loader
      * (which assumes ownership of FP on both paths). */
     if (version == NET_FILE_VERSION_SPARSE)
-        return network_load_v3(net, fp, &file_stat);
+        return network_load_v3(net, fp, &file_stat, filename);
     if (version != NET_FILE_VERSION && version != NET_FILE_VERSION_BIO
         && version != NET_FILE_VERSION_TRAINED) {
         errno = EINVAL;
@@ -1786,6 +1828,9 @@ bool network_load(CompactNeuralNetwork *net, const char *filename)
         }
     }
     if (ferror(fp)) { free(rec_w); errno = EIO; goto fail_block; }
+    /* Integrity seal AFTER structural validation (malformed files keep
+       their EINVAL) but BEFORE any commit to *net. */
+    if (!nn_verify_sidecar(filename)) { free(rec_w); errno = EIO; goto fail_block; }
     memcpy(inb, volt, topo.input_size * elem);
     memcpy(outb, volt + layer_offsets[topo.layer_count - 1], topo.output_size * elem);
     memcpy(pst, st, total_neurons * elem);

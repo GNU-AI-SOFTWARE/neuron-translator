@@ -362,22 +362,38 @@ int llm_save(const LlmModel *m, const char *path)
     double loss = m->train_loss;
     int64_t at = m->train_at;
 
-    /* digest covers header + payload + traininfo */
-    Sha256 c;
-    sha256_init(&c);
-    sha256_update(&c, header, sizeof header);
-    sha256_update(&c, m->params, LLM_PARAM_FLOATS * sizeof(float));
-    sha256_update(&c, m->bpe_a, m->n_merges * sizeof(uint16_t));
-    sha256_update(&c, m->bpe_b, m->n_merges * sizeof(uint16_t));
+    /* seal covers header + payload + traininfo.  KEYED (HMAC-SHA-256)
+       when a model key is configured — a plain SHA-256 detects
+       corruption but anyone can recompute it; without a key we keep
+       the legacy plain SHA-256 (integrity only). */
+    uint8_t key[SHA256_DIGEST_SIZE];
+    bool keyed = nn_load_key(key);
+    uint8_t digest[SHA256_DIGEST_SIZE];
     /* traininfo: 8+8+8+8 = 32 bytes on disk (at as int64) */
     uint8_t ti32[32];
     memcpy(ti32 + 0, &lr, 8);
     memcpy(ti32 + 8, &ep, 8);
     memcpy(ti32 + 16, &loss, 8);
     memcpy(ti32 + 24, &at, 8);
-    sha256_update(&c, ti32, sizeof ti32);
-    uint8_t digest[SHA256_DIGEST_SIZE];
-    sha256_final(&c, digest);
+    if (keyed) {
+        HmacSha256 c;
+        hmac_sha256_init(&c, key, SHA256_DIGEST_SIZE);
+        hmac_sha256_update(&c, header, sizeof header);
+        hmac_sha256_update(&c, m->params, LLM_PARAM_FLOATS * sizeof(float));
+        hmac_sha256_update(&c, m->bpe_a, m->n_merges * sizeof(uint16_t));
+        hmac_sha256_update(&c, m->bpe_b, m->n_merges * sizeof(uint16_t));
+        hmac_sha256_update(&c, ti32, sizeof ti32);
+        hmac_sha256_final(&c, digest);
+    } else {
+        Sha256 c;
+        sha256_init(&c);
+        sha256_update(&c, header, sizeof header);
+        sha256_update(&c, m->params, LLM_PARAM_FLOATS * sizeof(float));
+        sha256_update(&c, m->bpe_a, m->n_merges * sizeof(uint16_t));
+        sha256_update(&c, m->bpe_b, m->n_merges * sizeof(uint16_t));
+        sha256_update(&c, ti32, sizeof ti32);
+        sha256_final(&c, digest);
+    }
 
     int ok = fwrite(header, sizeof header, 1, f) == 1
           && fwrite(m->params, sizeof(float), LLM_PARAM_FLOATS, f)
@@ -454,16 +470,33 @@ llm_load_verified(const char *path, LlmModel *out)
         goto fail;
     }
     if (version >= 3u) {
-        /* verify the SHA-256 seal over header + payload + traininfo */
+        /* verify the seal over header + payload + traininfo.
+           Accept the legacy plain SHA-256 OR, when a model key is
+           configured, the keyed HMAC-SHA-256 (files sealed with a key
+           we do not have fail closed).  Both compares are
+           constant-time: early-exit memcmp would leak a matching
+           prefix length. */
         uint8_t digest[SHA256_DIGEST_SIZE];
         sha256(buf, off + payload + 32u, digest);
-        /* constant-time compare: the seal is a MAC-like integrity tag,
-         * early-exit memcmp would leak a matching prefix length */
         volatile uint8_t seal_diff = 0;
         for (size_t i = 0; i < SHA256_DIGEST_SIZE; i++)
             seal_diff |= digest[i] ^ buf[off + payload + 32u + i];
         if (seal_diff != 0) {
-            free(buf); errno = EINVAL; goto fail;   /* checksum mismatch */
+            uint8_t key[SHA256_DIGEST_SIZE];
+            if (nn_load_key(key)) {
+                HmacSha256 h;
+                hmac_sha256_init(&h, key, SHA256_DIGEST_SIZE);
+                hmac_sha256_update(&h, buf, off + payload + 32u);
+                hmac_sha256_final(&h, digest);
+                volatile uint8_t mac_diff = 0;
+                for (size_t i = 0; i < SHA256_DIGEST_SIZE; i++)
+                    mac_diff |= digest[i] ^ buf[off + payload + 32u + i];
+                if (mac_diff == 0)
+                    seal_diff = 0;   /* keyed seal matches */
+            }
+        }
+        if (seal_diff != 0) {
+            free(buf); errno = EINVAL; goto fail;   /* seal mismatch */
         }
         double lr; uint64_t ep; double loss; int64_t at;
         memcpy(&lr, buf + off + payload, 8);

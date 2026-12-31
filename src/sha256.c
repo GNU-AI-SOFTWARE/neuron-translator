@@ -18,6 +18,9 @@
 #include "sha256.h"
 
 #include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
 
 static const uint32_t K[64] = {
     0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
@@ -152,3 +155,119 @@ sha256(const void *data, size_t len, uint8_t out[SHA256_DIGEST_SIZE])
     sha256_update(&c, data, len);
     sha256_final(&c, out);
 }
+
+
+/* --- HMAC-SHA-256 (RFC 2104) ---------------------------------------- */
+
+void hmac_sha256_init(HmacSha256 *h, const uint8_t *key, size_t keylen)
+{
+    uint8_t k[SHA256_BLOCK_SIZE];
+    memset(k, 0, sizeof k);
+    if (keylen > SHA256_BLOCK_SIZE) {
+        sha256(key, keylen, k);          /* long keys are hashed first */
+    } else if (keylen > 0) {
+        memcpy(k, key, keylen);
+    }
+    uint8_t ipad[SHA256_BLOCK_SIZE];
+    for (size_t i = 0; i < SHA256_BLOCK_SIZE; i++) {
+        ipad[i] = k[i] ^ 0x36;
+        h->opad[i] = k[i] ^ 0x5c;
+    }
+    sha256_init(&h->inner);
+    sha256_update(&h->inner, ipad, sizeof ipad);
+    /* k and ipad are key material: wipe them */
+    memset(k, 0, sizeof k);
+    memset(ipad, 0, sizeof ipad);
+}
+
+void hmac_sha256_update(HmacSha256 *h, const void *data, size_t len)
+{
+    sha256_update(&h->inner, data, len);
+}
+
+void hmac_sha256_final(HmacSha256 *h, uint8_t out[SHA256_DIGEST_SIZE])
+{
+    uint8_t inner_digest[SHA256_DIGEST_SIZE];
+    sha256_final(&h->inner, inner_digest);
+    Sha256 outer;
+    sha256_init(&outer);
+    sha256_update(&outer, h->opad, sizeof h->opad);
+    sha256_update(&outer, inner_digest, sizeof inner_digest);
+    sha256_final(&outer, out);
+    memset(inner_digest, 0, sizeof inner_digest);
+    memset(h, 0, sizeof *h);
+}
+
+void hmac_sha256(const uint8_t *key, size_t keylen,
+                 const void *data, size_t len,
+                 uint8_t out[SHA256_DIGEST_SIZE])
+{
+    HmacSha256 h;
+    hmac_sha256_init(&h, key, keylen);
+    hmac_sha256_update(&h, data, len);
+    hmac_sha256_final(&h, out);
+}
+
+/* --- Seal key -------------------------------------------------------
+ * HMAC key for the model seal, from (first hit wins):
+ *   env GNUAI_MODEL_KEY      (64 hex chars)
+ *   env GNUAI_MODEL_KEY_FILE  (path to a file with 64 hex chars, 0600)
+ *   /root/.gnuai-model-key    (64 hex chars, 0600)
+ * Without a key the seal degrades to plain SHA-256 (integrity only,
+ * legacy behavior).  With a key, sidecars are "hmac:<hex>" and a sealed
+ * file whose key is unavailable FAILS CLOSED. */
+bool
+nn_load_key(uint8_t key[SHA256_DIGEST_SIZE])
+{
+    char hex[SHA256_DIGEST_SIZE * 2 + 1];
+    const char *env = getenv("GNUAI_MODEL_KEY");
+    const char *envfile = getenv("GNUAI_MODEL_KEY_FILE");
+    const char *path = "/root/.gnuai-model-key";
+    FILE *f = NULL;
+
+    if (env != NULL && env[0] != '\0')
+      {
+        if (strlen(env) != SHA256_DIGEST_SIZE * 2)
+            return false;
+        memcpy(hex, env, sizeof hex - 1);
+        hex[sizeof hex - 1] = '\0';
+      }
+    else
+      {
+        if (envfile != NULL && envfile[0] != '\0')
+            path = envfile;
+        else if (access(path, R_OK) != 0)
+            return false;
+        f = fopen(path, "r");
+        if (f == NULL)
+            return false;
+        if (fgets(hex, sizeof hex, f) == NULL)
+          {
+            fclose(f);
+            return false;
+          }
+        fclose(f);
+        size_t l = strlen(hex);
+        while (l > 0 && (hex[l-1] == '\n' || hex[l-1] == '\r'))
+            hex[--l] = '\0';
+        if (l != SHA256_DIGEST_SIZE * 2)
+            return false;
+      }
+    for (unsigned i = 0; i < SHA256_DIGEST_SIZE; i++)
+      {
+        int h, l;
+        char hi = hex[i * 2], lo = hex[i * 2 + 1];
+        if (hi >= '0' && hi <= '9') h = hi - '0';
+        else if (hi >= 'a' && hi <= 'f') h = hi - 'a' + 10;
+        else if (hi >= 'A' && hi <= 'F') h = hi - 'A' + 10;
+        else return false;
+        if (lo >= '0' && lo <= '9') l = lo - '0';
+        else if (lo >= 'a' && lo <= 'f') l = lo - 'a' + 10;
+        else if (lo >= 'A' && lo <= 'F') l = lo - 'A' + 10;
+        else return false;
+        key[i] = (uint8_t)((h << 4) | l);
+      }
+    memset(hex, 0, sizeof hex);
+    return true;
+}
+

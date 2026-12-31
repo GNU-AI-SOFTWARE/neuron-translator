@@ -22,6 +22,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include <stdbool.h>
 
 #define SHA256_DIGEST_SIZE 32u
 #define SHA256_BLOCK_SIZE  64u
@@ -45,5 +46,26 @@ void sha256_final(Sha256 *c, uint8_t out[SHA256_DIGEST_SIZE]);
 /** @brief One-shot convenience */
 void sha256(const void *data, size_t len,
             uint8_t out[SHA256_DIGEST_SIZE]);
+
+/* --- HMAC-SHA-256 (RFC 2104) -------------------------------------------
+ * Used to KEY the model-file seal: a plain SHA-256 detects corruption
+ * but anyone can recompute it; HMAC with a key readable only by the
+ * trusted party (0600 key file) also detects adversarial tampering. */
+typedef struct HmacSha256 {
+    Sha256 inner;                /**< H((K^ipad) || msg) */
+    uint8_t opad[SHA256_BLOCK_SIZE]; /**< K^opad, kept for finalize */
+} HmacSha256;
+
+void hmac_sha256_init(HmacSha256 *h, const uint8_t *key, size_t keylen);
+void hmac_sha256_update(HmacSha256 *h, const void *data, size_t len);
+void hmac_sha256_final(HmacSha256 *h, uint8_t out[SHA256_DIGEST_SIZE]);
+void hmac_sha256(const uint8_t *key, size_t keylen,
+                 const void *data, size_t len,
+                 uint8_t out[SHA256_DIGEST_SIZE]);
+
+/* Load the model-seal HMAC key (env GNUAI_MODEL_KEY, env
+   GNUAI_MODEL_KEY_FILE, or /root/.gnuai-model-key; 64 hex chars).
+   Returns false when no key is configured (seal = plain SHA-256). */
+bool nn_load_key(uint8_t key[SHA256_DIGEST_SIZE]);
 
 #endif /* SHA256_H */
